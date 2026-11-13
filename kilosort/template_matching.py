@@ -565,7 +565,14 @@ PAIR_NEAR = 16       # correlated neighbours tested per template
 
 
 def _pair_cache(ctc, s, chunk=64):
-    """Per template y: its PAIR_NEAR most correlated templates and c at each lag."""
+    """Per template y: the (template j, lag) entries the pair re-fit tests.
+
+    An entry is one of y's PAIR_NEAR most correlated templates at a lag where
+    c >= PAIR_C_MIN. Returns (n, P) tensors: 'pair_j', 'pair_lag' (samples,
+    j's time minus y's time) and 'pair_c' (0 marks padding). P is the largest
+    entry count of any template; on a 512-channel recording the mean was 22
+    entries of the 16 x 163 possible, so the table is stored packed.
+    """
     n = ctc.shape[0]
     K = min(PAIR_NEAR, max(n - 1, 1))
     near = torch.zeros((n, K), dtype=torch.int64, device=ctc.device)
@@ -585,7 +592,15 @@ def _pair_cache(ctc, s, chunk=64):
                             c_sel, torch.zeros_like(c_sel))
         near[ys] = idx.T
         cn[ys] = c_sel.transpose(0, 1)
-    return {'pair_near': near, 'pair_c': cn}
+    # Pack: entries with c > 0 first, in their (neighbour, lag) order.
+    n_lag = ctc.shape[2]
+    flat = cn.reshape(n, K * n_lag)
+    used = flat > 0
+    P = max(int(used.sum(1).max()), 1)
+    pos = torch.argsort((~used).to(torch.uint8), dim=1, stable=True)[:, :P]
+    return {'pair_j': near.gather(1, pos // n_lag),
+            'pair_lag': pos % n_lag - n_lag // 2,
+            'pair_c': flat.gather(1, pos)}
 
 
 def _disjoint_groups(times, width):
@@ -605,33 +620,25 @@ def _disjoint_groups(times, width):
 
 def _pair_refit(Xres, B, st, amps, th_amps, k, ctc, s, U_time, unit_cache,
                 tiwave, trange, nt, Th2):
-    if 'pair_near' not in unit_cache:
+    if 'pair_j' not in unit_cache:
         unit_cache.update(_pair_cache(ctc, s))
-    near, cn = unit_cache['pair_near'], unit_cache['pair_c']
+    ent_j, ent_lag, ent_c = (unit_cache['pair_j'], unit_cache['pair_lag'],
+                             unit_cache['pair_c'])
     NT = B.shape[1]
     px, py = st[:k, 0], st[:k, 1]
-    stat_best = torch.zeros(k, device=B.device)
-    arg_best = torch.zeros(k, dtype=torch.int64, device=B.device)
-    nl = trange.numel()
-    K = near.shape[1]
-    for a in range(0, k, 4096):
-        x, y = px[a:a + 4096], py[a:a + 4096]
-        tt = x.view(-1, 1, 1) + trange.view(1, 1, -1)                  # (m, 1, n_lag)
-        ok = (tt >= nt) & (tt < NT - nt)
-        r = B[near[y].unsqueeze(-1), tt.clamp(0, NT - 1)]              # (m, K, n_lag)
-        c = cn[y]
-        stat = torch.clamp(r, min=0) ** 2 / (1 - c * c)
-        stat = torch.where((c > 0) & ok, stat, torch.zeros_like(stat))
-        sb, ab = stat.reshape(len(x), -1).max(1)
-        stat_best[a:a + 4096] = sb
-        arg_best[a:a + 4096] = ab
+    tt = px.view(-1, 1) + ent_lag[py]                                  # (k, P)
+    c = ent_c[py]
+    r = B[ent_j[py], tt.clamp(0, NT - 1)]
+    stat = torch.clamp(r, min=0) ** 2 / (1 - c * c)
+    stat = torch.where((c > 0) & (tt >= nt) & (tt < NT - nt), stat,
+                       torch.zeros_like(stat))
+    stat_best, arg_best = stat.max(1)
     par = torch.nonzero(stat_best > Th2)[:, 0]
     if len(par) == 0:
         return st, amps, th_amps, k
-    kk, ll = arg_best[par] // nl, arg_best[par] % nl
-    j = near[py[par], kk]
-    tj = px[par] + trange[ll]
-    c = cn[py[par], kk, ll]
+    j = ent_j[py[par], arg_best[par]]
+    tj = tt[par, arg_best[par]]
+    c = c[par, arg_best[par]]
     sj = stat_best[par]
     # One new spike per window, as in the main loop: keep the best statistic.
     best_at = torch.zeros(NT, device=B.device)

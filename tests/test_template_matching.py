@@ -1584,3 +1584,40 @@ def test_pair_refit_ignores_uncorrelated_and_near_identical_templates():
         ctc, cache = prepare_matching(ops, U, return_cache=True)
         pc = tm._pair_cache(ctc, cache['s'])
         assert float(pc['pair_c'].abs().max()) == 0.0
+
+
+def test_pair_cache_lists_every_correlated_entry_once():
+    # The packed table must hold exactly the (template, lag) entries with
+    # c >= PAIR_C_MIN of the neighbours whose peak c is in [C_MIN, C_MAX].
+    import kilosort.template_matching as tm
+    torch.manual_seed(3)
+    n, n_chan, nt, n_pcs = 9, 6, 21, 3
+    W = torch.linalg.qr(torch.randn(nt, n_pcs))[0].T.contiguous()
+    base = torch.randn(3, n_pcs, n_chan)
+    U = (base[torch.arange(n) % 3] + 0.8 * torch.randn(n, n_pcs, n_chan)) * 5
+    ops = {'nt': nt, 'wPCA': W}
+    ctc, cache = prepare_matching(ops, U, return_cache=True)
+    s = cache['s']
+    pc = tm._pair_cache(ctc, s)
+    cc = ctc * s.view(1, -1, 1)                      # c[j, y, lag]
+    peak = cc.amax(2)
+    want = set()
+    for y in range(n):
+        for j in range(n):
+            if j == y or not (tm.PAIR_C_MIN <= peak[j, y] <= tm.PAIR_C_MAX):
+                continue
+            for lag in range(2 * nt + 1):
+                if cc[j, y, lag] >= tm.PAIR_C_MIN:
+                    want.add((y, j, lag - nt))
+    assert len(want) > 10                            # the case is not empty
+    got = {}
+    for y in range(n):
+        for p in range(pc['pair_c'].shape[1]):
+            c = float(pc['pair_c'][y, p])
+            if c > 0:
+                key = (y, int(pc['pair_j'][y, p]), int(pc['pair_lag'][y, p]))
+                assert key not in got
+                got[key] = c
+    assert set(got) == want
+    for (y, j, lag), c in got.items():
+        assert c == float(cc[j, y, lag + nt])
