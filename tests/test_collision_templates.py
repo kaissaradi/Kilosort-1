@@ -150,3 +150,20 @@ def test_resolve_does_not_add_a_spike_the_neuron_already_has(scene):
     assert np.isin(a_times, np.concatenate([ta, tcol + 2])).all()
     assert (a_times == extra[0]).sum() == 1                                      # no doubles
     assert a_times.size <= ta.size + tcol.size
+
+
+def test_drop_removes_the_sum_template_before_the_peel(scene, monkeypatch):
+    ops, Wall, *_ = _sort_state(scene)
+    U = Wall.transpose(1, 2).contiguous()                 # peel layout: (n, n_pcs, n_channels)
+    out = ct.drop_collision_templates(ops, U)
+    assert out.shape[0] == 3
+    assert [f['unit'] for f in ops['collision_templates']] == [3]
+    assert np.array_equal(out.numpy(), U[:3].numpy())     # the pair and the far unit stay, in order
+    monkeypatch.setenv('KILOSORT_NO_COLLISION_UNITS', '1')
+    assert ct.drop_collision_templates(ops, U).shape[0] == 4
+
+
+def test_drop_keeps_every_template_when_none_is_a_sum(scene):
+    ops, Wall, *_ = _sort_state(scene, with_collision=False)
+    U = Wall.transpose(1, 2).contiguous()
+    assert ct.drop_collision_templates(ops, U).shape[0] == 3

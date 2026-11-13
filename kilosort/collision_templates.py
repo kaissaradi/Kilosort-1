@@ -22,8 +22,11 @@ A unit C is a collision unit when ALL of these hold, for some neighbours A, B:
     often than its rarer member fires. This keeps a real neuron whose shape
     happens to resemble two neighbours.
 
-These units form in the FINAL clustering, not the first: a filter on the
-first-pass templates found none (2026-11-10), so the step sits here.
+`drop_collision_templates` applies the waveform rules to the templates given
+to the peel and removes the sum templates there. That is the main fix: the
+first clustering makes one sum template per lag, and the peel gave each
+collision to such a template (traced on the hybrids, 2026-11-12). The final
+step stays for the collision units that still form in the final clustering.
 """
 import logging
 import os
@@ -42,6 +45,7 @@ TOL = 6                 # samples
 SIZE = 0.5
 MIN_SPIKES = 30
 N_CHANNELS = 24         # strongest channels of C used for the fit
+MAX_MEMBERS = 8         # candidate pair members per unit
 
 
 def _shifted(x, shifts):
@@ -67,7 +71,7 @@ def _present(tc, tu, shift):
     return float(near.mean())
 
 
-def find_collision_templates(waveforms, positions, trains, near_misses=None):
+def find_collision_templates(waveforms, positions, trains=None, near_misses=None):
     """Indices of collision templates, with the pair that explains each.
 
     waveforms : (n_units, nt, n_channels) array, one common amplitude unit.
@@ -81,7 +85,11 @@ def find_collision_templates(waveforms, positions, trains, near_misses=None):
     """
     wf = np.asarray(waveforms, dtype=np.float64)
     n_units = wf.shape[0]
-    counts = np.array([t.size for t in trains])
+    use_trains = trains is not None
+    # Without spike trains (templates before the peel) only the waveform
+    # rules apply: fit quality, gain over one template, and weights.
+    counts = (np.array([t.size for t in trains]) if use_trains
+              else np.full(n_units, MIN_SPIKES))
     ptp = wf.max(1) - wf.min(1)                       # (n_units, n_channels)
     main = ptp.argmax(1)
     live = np.flatnonzero((counts >= MIN_SPIKES) & (ptp.max(1) > 0))
@@ -90,7 +98,7 @@ def find_collision_templates(waveforms, positions, trains, near_misses=None):
     for c in live:
         dist = np.hypot(*(positions[main[live]] - positions[main[c]]).T)
         nb = live[(dist <= NEIGHBOUR_UM) & (live != c)
-                  & (counts[live] * SIZE > counts[c])]
+                  & ((counts[live] * SIZE > counts[c]) | (not use_trains))]
         if nb.size < 2:
             continue
         ch = np.argsort(-ptp[c])[:N_CHANNELS]
@@ -98,6 +106,15 @@ def find_collision_templates(waveforms, positions, trains, near_misses=None):
         yy = float(y @ y)
         if yy <= 0:
             continue
+        # Keep the MAX_MEMBERS neighbours that fit C best on their own: both
+        # members of a pair carry a large share of C. This bounds the cost.
+        if nb.size > MAX_MEMBERS:
+            single = np.empty(nb.size)
+            for q, u in enumerate(nb):
+                Xu = _shifted(wf[u][:, ch], shifts)
+                du = (Xu * Xu).sum(1)
+                single[q] = ((Xu @ y) ** 2 / np.maximum(du, 1e-12)).max()
+            nb = nb[np.sort(np.argsort(-single, kind='stable')[:MAX_MEMBERS])]
         X = np.concatenate([_shifted(wf[u][:, ch], shifts) for u in nb])
         owner = np.repeat(np.arange(nb.size), shifts.size)
         shift_of = np.tile(shifts, nb.size)
@@ -125,8 +142,9 @@ def find_collision_templates(waveforms, positions, trains, near_misses=None):
             why = 'r2'
         elif best - r1 < GAIN:
             why = 'gain'
-        elif not (_present(trains[c], trains[a], sa) < PRESENT
-                  and _present(trains[c], trains[b], sb) < PRESENT):
+        elif use_trains and not (
+                _present(trains[c], trains[a], sa) < PRESENT
+                and _present(trains[c], trains[b], sb) < PRESENT):
             why = 'present'
         else:
             found.append(row)
@@ -134,6 +152,37 @@ def find_collision_templates(waveforms, positions, trains, near_misses=None):
         if near_misses is not None:
             near_misses.append(dict(row, failed=why))
     return found
+
+
+def drop_collision_templates(ops, U):
+    """Remove peel templates that are the sum of two other templates.
+
+    U : (n_templates, n_pcs, n_channels), the templates given to the peel.
+    The first clustering groups the collisions of two neighbours into
+    templates of their own, one per lag. The peel then gives each collision
+    to such a template and neither neuron gets its spike. Without the sum
+    template the peel explains the event with the two neurons' templates.
+    A template that is a member of a pair is never removed.
+    Check-only switch: KILOSORT_NO_COLLISION_UNITS=1 skips the step.
+    """
+    ops['collision_templates'] = []
+    if os.environ.get('KILOSORT_NO_COLLISION_UNITS'):
+        return U
+    import torch
+    W = ops['wPCA'].to(U.device).float()
+    wf = torch.einsum('ipc,pt->itc', torch.nan_to_num(U.float()), W)
+    positions = np.stack([np.asarray(ops['xc']), np.asarray(ops['yc'])], axis=1)
+    found = find_collision_templates(wf.cpu().numpy(), positions)
+    members = {f['a'] for f in found} | {f['b'] for f in found}
+    found = [f for f in found if f['unit'] not in members]
+    ops['collision_templates'] = found
+    logger.info(f'collision templates: removed {len(found)} of {U.shape[0]} '
+                f'before the peel')
+    if not found:
+        return U
+    keep = np.ones(U.shape[0], dtype=bool)
+    keep[[f['unit'] for f in found]] = False
+    return U[torch.as_tensor(keep, device=U.device)].contiguous()
 
 
 def resolve_collision_units(ops, Wall, clu, st, tF):

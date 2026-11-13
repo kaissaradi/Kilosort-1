@@ -537,11 +537,138 @@ def run_matching(ops, X, U, ctc, device=torch.device('cuda'), unit_cache=None):
         fused_peel.peel_subtract(Xres, B, iX, iY, amp, U_time, ctc, ctc_p,
                                  tiwave, trange, nt, n)
 
+    if (k > 0 and not use_lam
+            and not os.environ.get('KILOSORT_NO_PAIR_REFIT')):
+        st, amps, th_amps, k = _pair_refit(
+            Xres, B, st, amps, th_amps, k, ctc, s, U_time, unit_cache,
+            tiwave, trange, nt, Th2)
+
     st = st[:k]
     amps = amps[:k]
     th_amps = th_amps[:k]
 
     return  st, amps, th_amps, Xres
+
+
+# Pair re-fit. The peel fits one template per window with a free amplitude.
+# When two correlated neighbours fire together, the first template absorbs a
+# fraction c of the second spike (c = normalised correlation of the two
+# templates at that lag), so the second spike's residual projection is only
+# (1 - c^2) of its true size and can fall below the threshold. The correct
+# test for "is unit j also present, given unit y was fitted here" is the gain
+# of the joint least-squares fit over the single fit: r_j^2 / (1 - c^2), with
+# r_j the residual projection. Under noise alone that statistic has the same
+# distribution as the ordinary score, so the same threshold applies.
+PAIR_C_MIN = 0.3     # below this the correction is under 10 % -- not worth a test
+PAIR_C_MAX = 0.9     # above this the two templates are one unit (the template merge bar)
+PAIR_NEAR = 16       # correlated neighbours tested per template
+
+
+def _pair_cache(ctc, s, chunk=64):
+    """Per template y: its PAIR_NEAR most correlated templates and c at each lag."""
+    n = ctc.shape[0]
+    K = min(PAIR_NEAR, max(n - 1, 1))
+    near = torch.zeros((n, K), dtype=torch.int64, device=ctc.device)
+    cn = torch.zeros((n, K, ctc.shape[2]), dtype=ctc.dtype, device=ctc.device)
+    ar = torch.arange(n, device=ctc.device)
+    for a in range(0, n, chunk):
+        ys = ar[a:a + chunk]
+        # c[j, y, lag] = <u_j, u_y shifted> / (|u_j| |u_y|); ctc rows carry s_j.
+        cc = ctc[:, ys, :] * s[ys].view(1, -1, 1)
+        peak = cc.amax(2)
+        peak[ys, ar[:len(ys)]] = 0
+        peak = torch.where((peak >= PAIR_C_MIN) & (peak <= PAIR_C_MAX),
+                           peak, torch.zeros_like(peak))
+        top, idx = torch.topk(peak, K, dim=0)                 # (K, n_ys)
+        c_sel = cc[idx, ar[:len(ys)].view(1, -1), :]          # (K, n_ys, n_lag)
+        c_sel = torch.where((c_sel >= PAIR_C_MIN) & (top > 0).unsqueeze(-1),
+                            c_sel, torch.zeros_like(c_sel))
+        near[ys] = idx.T
+        cn[ys] = c_sel.transpose(0, 1)
+    return {'pair_near': near, 'pair_c': cn}
+
+
+def _disjoint_groups(times, width):
+    """Split spike rows into groups whose members are >= `width` samples apart."""
+    t = times.cpu().numpy()
+    order = np.argsort(t, kind='stable')
+    last, groups = [], []
+    for i in order:
+        for g in range(len(groups)):
+            if t[i] - last[g] >= width:
+                groups[g].append(i); last[g] = t[i]
+                break
+        else:
+            groups.append([i]); last.append(t[i])
+    return [torch.as_tensor(g, dtype=torch.int64, device=times.device) for g in groups]
+
+
+def _pair_refit(Xres, B, st, amps, th_amps, k, ctc, s, U_time, unit_cache,
+                tiwave, trange, nt, Th2):
+    if 'pair_near' not in unit_cache:
+        unit_cache.update(_pair_cache(ctc, s))
+    near, cn = unit_cache['pair_near'], unit_cache['pair_c']
+    NT = B.shape[1]
+    px, py = st[:k, 0], st[:k, 1]
+    stat_best = torch.zeros(k, device=B.device)
+    arg_best = torch.zeros(k, dtype=torch.int64, device=B.device)
+    nl = trange.numel()
+    K = near.shape[1]
+    for a in range(0, k, 4096):
+        x, y = px[a:a + 4096], py[a:a + 4096]
+        tt = x.view(-1, 1, 1) + trange.view(1, 1, -1)                  # (m, 1, n_lag)
+        ok = (tt >= nt) & (tt < NT - nt)
+        r = B[near[y].unsqueeze(-1), tt.clamp(0, NT - 1)]              # (m, K, n_lag)
+        c = cn[y]
+        stat = torch.clamp(r, min=0) ** 2 / (1 - c * c)
+        stat = torch.where((c > 0) & ok, stat, torch.zeros_like(stat))
+        sb, ab = stat.reshape(len(x), -1).max(1)
+        stat_best[a:a + 4096] = sb
+        arg_best[a:a + 4096] = ab
+    par = torch.nonzero(stat_best > Th2)[:, 0]
+    if len(par) == 0:
+        return st, amps, th_amps, k
+    kk, ll = arg_best[par] // nl, arg_best[par] % nl
+    j = near[py[par], kk]
+    tj = px[par] + trange[ll]
+    c = cn[py[par], kk, ll]
+    sj = stat_best[par]
+    # One new spike per window, as in the main loop: keep the best statistic.
+    best_at = torch.zeros(NT, device=B.device)
+    best_at.scatter_reduce_(0, tj, sj, reduce='amax')
+    pooled = max_pool1d(best_at.view(1, 1, -1), 2 * nt + 1, stride=1, padding=nt)[0, 0]
+    keep = sj >= pooled[tj]
+    # exact ties at one time: keep the lowest row only
+    row = torch.arange(len(par), device=B.device)
+    first = torch.full((NT,), len(par), dtype=torch.int64, device=B.device)
+    first.scatter_reduce_(0, tj[keep], row[keep], reduce='amin')
+    keep &= first[tj] == row
+    par, j, tj, c, sj = par[keep], j[keep], tj[keep], c[keep], sj[keep]
+    m = len(par)
+    # Joint least-squares amplitudes (stock units: amp = projection * s).
+    beta_j = B[j, tj] / (1 - c * c)
+    amp_j = (beta_j * s[j]).view(-1, 1)
+    d_amp_y = (-c * beta_j * s[py[par]]).view(-1, 1)
+    # Subtract j and correct y. `-=` with repeated indices keeps one write
+    # only, so each statement gets spikes whose windows do not overlap.
+    for units, times, amp in ((j, tj, amp_j), (py[par], px[par], d_amp_y)):
+        for g in _disjoint_groups(times, 2 * nt + 1):
+            waves = U_time[units[g]].permute(1, 0, 2)                    # (C, m, nt)
+            Xres[:, times[g].view(-1, 1) + tiwave] -= amp[g] * waves
+            B[:, (times[g].view(-1, 1) + trange).clamp(0, NT - 1)] -= (
+                amp[g] * ctc[:, units[g], :])
+    amps[par] += d_amp_y
+    need = k + m
+    if need > st.shape[0]:
+        extra = need - st.shape[0]
+        st = torch.cat((st, st.new_zeros((extra, 2))), 0)
+        amps = torch.cat((amps, amps.new_zeros((extra, 1))), 0)
+        th_amps = torch.cat((th_amps, th_amps.new_zeros((extra, 1))), 0)
+    st[k:need, 0] = tj
+    st[k:need, 1] = j
+    amps[k:need] = amp_j
+    th_amps[k:need, 0] = sj.sqrt()
+    return st, amps, th_amps, need
 
 
 def physical_template_similarity(wa, wb, whitening_inv, W, WtW=None,

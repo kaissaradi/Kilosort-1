@@ -1530,3 +1530,57 @@ def test_coincidence_prefilter_is_a_superset_of_the_sliding_matcher(fs):
         assert frac == 1.0
         assert (4, 9) in _coincidence_candidate_pairs(
             {4: base, 9: base + offset}, fs=fs, frac_thresh=0.90)
+
+
+def _pair_refit_case(norm=14.0, c=0.7, lag=0):
+    """Two templates with correlation c; one spike of each, `lag` samples apart."""
+    torch.manual_seed(1)
+    n_chan, nt, n_pcs = 6, 21, 3
+    W = torch.linalg.qr(torch.randn(nt, n_pcs))[0].T.contiguous()
+    a = torch.randn(n_pcs, n_chan); a = a / a.norm()
+    v = torch.randn(n_pcs, n_chan); v = v - (v * a).sum() * a; v = v / v.norm()
+    U = torch.stack((a, c * a + (1 - c * c) ** 0.5 * v)) * norm
+    ops = {'Th_learned': 8.0, 'nt': nt, 'max_peels': 20, 'wPCA': W}
+    waves = torch.einsum('ijk, jl -> ikl', U, W)          # (unit, chan, nt)
+    X = 0.01 * torch.randn(n_chan, 600)
+    t0 = 300
+    X[:, t0 - nt // 2: t0 + nt // 2 + 1] += waves[0]
+    X[:, t0 + lag - nt // 2: t0 + lag + nt // 2 + 1] += waves[1]
+    return ops, X, U, t0
+
+
+def test_pair_refit_recovers_the_second_spike_of_a_collision(monkeypatch):
+    ops, X, U, t0 = _pair_refit_case()
+    ctc = prepare_matching(ops, U)
+    monkeypatch.setenv('KILOSORT_NO_PAIR_REFIT', '1')
+    st0, a0, _, _ = run_matching(ops, X.clone(), U, ctc, device=torch.device('cpu'))
+    assert len(st0) == 1                 # the peel alone finds one spike
+    assert a0[0, 0] > 1.5                # ...with the partner absorbed in its amplitude
+    monkeypatch.delenv('KILOSORT_NO_PAIR_REFIT')
+    st1, a1, th1, Xres = run_matching(ops, X.clone(), U, ctc, device=torch.device('cpu'))
+    assert sorted(st1[:, 1].tolist()) == [0, 1]
+    assert (st1[:, 0] - t0).abs().max() <= 1
+    assert torch.allclose(a1[:, 0], torch.ones(2), atol=0.05)   # joint fit: both near 1
+    assert Xres.abs().max() < 0.2        # both waveforms are gone from the residual
+    assert (th1[:, 0] > ops['Th_learned']).all()
+
+
+def test_pair_refit_adds_nothing_to_a_single_spike():
+    ops, X, U, t0 = _pair_refit_case()
+    nt = ops['nt']
+    waves1 = torch.einsum('jk, jl -> kl', U[1], ops['wPCA'])
+    X[:, t0 - nt // 2: t0 + nt // 2 + 1] -= waves1          # leave unit 0 alone
+    X[:, t0 - nt // 2: t0 + nt // 2 + 1] *= 1.6             # large, but one unit
+    ctc = prepare_matching(ops, U)
+    st, a, _, _ = run_matching(ops, X.clone(), U, ctc, device=torch.device('cpu'))
+    assert st[:, 1].tolist() == [0]
+    assert abs(float(a[0, 0]) - 1.6) < 0.05
+
+
+def test_pair_refit_ignores_uncorrelated_and_near_identical_templates():
+    import kilosort.template_matching as tm
+    for c in (0.1, 0.97):
+        ops, X, U, _ = _pair_refit_case(c=c)
+        ctc, cache = prepare_matching(ops, U, return_cache=True)
+        pc = tm._pair_cache(ctc, cache['s'])
+        assert float(pc['pair_c'].abs().max()) == 0.0

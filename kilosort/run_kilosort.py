@@ -1173,6 +1173,10 @@ def detect_spikes(ops, device, bfile, tic0=np.nan, progress_bar=None,
             verbose=verbose, tic0=tic0,
         )
 
+    if not use_ei:
+        from kilosort import collision_templates
+        Wall3 = collision_templates.drop_collision_templates(ops, Wall3)
+
     tic = time.time()
     logger.info(' ')
     logger.info('Extracting spikes using cluster waveforms')
@@ -1199,9 +1203,10 @@ def detect_spikes(ops, device, bfile, tic0=np.nan, progress_bar=None,
             spike_capacity_hint=int(n_univ_spikes * 1.5) + 10_000, ei=E,
             )
         Wall3 = ei_peel.ei_pcs(ops, E)
-    _trace('stage2_learned', st=st,
-           tmain=(Wall3.detach().float().norm(dim=1).argmax(dim=1)
-                  if os.environ.get('KILOSORT_TRACE_DIR') else np.zeros(0)))
+    if os.environ.get('KILOSORT_TRACE_DIR'):
+        _trace('stage2_learned', st=st,
+               tmain=Wall3.detach().float().norm(dim=1).argmax(dim=1),
+               Wall=Wall3, wPCA=ops['wPCA'], xc=ops['xc'], yc=ops['yc'])
    
     log_thread_count(logger)
 
