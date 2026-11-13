@@ -94,6 +94,8 @@ def find_collision_templates(waveforms, positions, trains=None, near_misses=None
     main = ptp.argmax(1)
     live = np.flatnonzero((counts >= MIN_SPIKES) & (ptp.max(1) > 0))
     shifts = np.arange(-MAX_SHIFT, MAX_SHIFT + 1)
+    nt = wf.shape[1]
+    wf_ct = np.ascontiguousarray(wf.transpose(0, 2, 1))   # (unit, channel, time)
     found = []
     for c in live:
         dist = np.hypot(*(positions[main[live]] - positions[main[c]]).T)
@@ -106,14 +108,21 @@ def find_collision_templates(waveforms, positions, trains=None, near_misses=None
         yy = float(y @ y)
         if yy <= 0:
             continue
+        y_back = (_shifted(wf[c][:, ch], -shifts)
+                  .reshape(shifts.size, nt, ch.size)
+                  .transpose(0, 2, 1).reshape(shifts.size, -1))
         # Keep the MAX_MEMBERS neighbours that fit C best on their own: both
         # members of a pair carry a large share of C. This bounds the cost.
         if nb.size > MAX_MEMBERS:
-            single = np.empty(nb.size)
-            for q, u in enumerate(nb):
-                Xu = _shifted(wf[u][:, ch], shifts)
-                du = (Xu * Xu).sum(1)
-                single[q] = ((Xu @ y) ** 2 / np.maximum(du, 1e-12)).max()
+            # <shift_s(x), y> = <x, shift_-s(y)>: shift y once, not each x.
+            xn = wf_ct[nb[:, None], ch[None, :]]               # (n, ch, nt)
+            gs = xn.reshape(nb.size, -1) @ y_back.T            # (n, n_shifts)
+            # |shift_s(x)|^2 is the energy of the samples the shift keeps.
+            e = np.cumsum((xn * xn).sum(1), axis=1)            # (n, nt)
+            e = np.concatenate([np.zeros((nb.size, 1)), e], axis=1)
+            du = np.where(shifts >= 0, e[:, nt - np.abs(shifts)],
+                          e[:, -1:] - e[:, np.abs(shifts)])
+            single = (gs * gs / np.maximum(du, 1e-12)).max(1)
             nb = nb[np.sort(np.argsort(-single, kind='stable')[:MAX_MEMBERS])]
         X = np.concatenate([_shifted(wf[u][:, ch], shifts) for u in nb])
         owner = np.repeat(np.arange(nb.size), shifts.size)
