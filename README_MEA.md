@@ -79,6 +79,7 @@ python tools/run_full_sort.py --data chunk.bin --results-dir out/kilosort4 --pro
 | `KILOSORT_NO_VETO_DEDUP=1` | Refractory veto counts double detections as violations, as before 2026-11-10 (it split one neuron in two). Changes the output. |
 | `KILOSORT_NO_COLLISION_UNITS=1` | Skip both collision steps: the filter that removes summed (collision) templates before the peel, and the final step that gives the spikes of a summed unit back to its two neurons. Changes the output. |
 | `KILOSORT_NO_PAIR_REFIT=1` | Skip the pair re-fit at the end of each peel batch (the joint fit that recovers the second spike of two correlated templates). Changes the output. |
+| `KILOSORT_NO_TIME_SPLIT_MERGE=1` | Final merge does not join two units that are one neuron cut in time (same template and amplitude, almost never active together, refractory together). Their CCG is nearly empty, so the CCG test alone refuses them. Changes the output. |
 | `KILOSORT_TRACE_DIR=dir` | Save the spike table after each sorter stage. |
 | `KS4_DUMP_RESIDUAL=dir:batches` | Save the peel residual for the given batches. |
 

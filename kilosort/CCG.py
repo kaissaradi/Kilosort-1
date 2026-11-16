@@ -113,6 +113,36 @@ def check_CCG(st1, st2=None, nbins = 500, tbin  = 1/1000, acg_threshold=0.2,
     cross_refractory = R12<ccg_threshold and (Q12<.05)# or Q00<.25)
     return is_refractory, cross_refractory, R12
 
+def coactivity(st1, st2, nbins=500, tbin=1/1000, assume_sorted=False):
+    """How often two trains fire together, relative to independence.
+
+    Uses the same CCG as check_CCG. Returns (ratio, expected):
+    ratio = max(R00, R01) as CCG_metrics defines them (observed baseline
+    coincidence rate / rate expected if the trains were independent);
+    expected = expected number of pairs in the far range irange1 under
+    independence. Empty trains or T == 0 give (nan, 0.0).
+    """
+    st1 = np.asarray(st1)
+    st2 = np.asarray(st2)
+    if st1.size == 0 or st2.size == 0:
+        return np.nan, 0.0
+    K, T = compute_CCG(st1, st2, nbins=nbins, tbin=tbin,
+                       assume_sorted=assume_sorted)
+    if T == 0:
+        return np.nan, 0.0
+    # Same ranges and expressions as CCG_metrics.
+    irange1 = np.hstack((np.arange(1,nbins//2), np.arange(3*nbins//2, 2*nbins)))
+    irange2 = np.arange(nbins-50, nbins-10)
+    irange3 = np.arange(nbins+10, nbins+50)
+
+    R00 = K[irange1].sum() / (len(irange1) * tbin * len(st1) * len(st2) /T)
+    R1 = K[irange2].sum() / (len(irange2) * tbin * len(st1) * len(st2) /T)
+    R2 = K[irange3].sum() / (len(irange3) * tbin * len(st1) * len(st2) /T)
+    R01 = np.maximum(R1, R2)
+
+    expected = len(irange1) * tbin * len(st1) * len(st2) / T
+    return float(np.maximum(R00, R01)), float(expected)
+
 def similarity(Wall, W, nt=61):
     WtW = conv1d(W.reshape(-1, 1,nt), W.reshape(-1, 1 ,nt), padding = nt) 
     WtW = torch.flip(WtW, [2,])

@@ -700,6 +700,22 @@ def physical_template_similarity(wa, wb, whitening_inv, W, WtW=None,
     return corr.max() if lag_index is None else corr[int(lag_index)]
 
 
+# Time-split merge (final 'ccg' merge only).
+# One neuron can end up as two units cut in time: unit A fires early in the
+# recording, unit B late, because the waveform changed slightly. Their CCG is
+# then almost empty. check_CCG needs Q12 < 0.05, and Q12 is built from the
+# observed CCG baseline, so an empty CCG cannot pass and the merge is refused.
+# Measured on a real recording: four such pairs, template similarity
+# 0.94-0.97, amplitude ratio 0.99-1.03, R12 = 0.000, Q12 = 0.066-0.090, CCG
+# baseline 6-10 % of the independence expectation. Each stayed as two units.
+# Rule: merge such a pair when the templates match, the amplitudes agree, the
+# trains are not co-active, and the union is refractory.
+# Check-only switch: KILOSORT_NO_TIME_SPLIT_MERGE=1 turns the rule off.
+TIME_SPLIT_SIM = 0.9             # template similarity needed
+TIME_SPLIT_COACTIVITY = 0.25     # CCG baseline / independence expectation must be below this
+TIME_SPLIT_MIN_EXPECTED = 50     # pairs expected in the far CCG range, so the ratio means something
+
+
 def merging_function(ops, Wall, clu, st, tF, r_thresh=0.5, mode='ccg', check_dt=True,
                      device=torch.device('cuda'), max_sweeps=None, ei=None):
     # ei: optional (n_units, n_chan, nt) EIs of these clusters (kilosort.ei_peel.unit_eis). In 'ccg' mode a pair is
@@ -707,6 +723,8 @@ def merging_function(ops, Wall, clu, st, tF, r_thresh=0.5, mode='ccg', check_dt=
     # 0.67-1.5 -- before the CCG test, instead of PC-template similarity >= r_thresh.
     clu2 = clu.copy()
     use_ei = ei is not None and mode == 'ccg'
+    time_split_merge = (mode == 'ccg' and not use_ei
+                        and not os.environ.get('KILOSORT_NO_TIME_SPLIT_MERGE'))
     if use_ei:
         from kilosort import ei_peel
         E_m = ei.to(device).clone()
@@ -855,6 +873,7 @@ def merging_function(ops, Wall, clu, st, tF, r_thresh=0.5, mode='ccg', check_dt=
     nmerge = 0
     union_acg_veto_count = 0
     borderline_rescue_count = 0
+    time_split_count = 0
     borderline_rescue_events = []
     merge_members = [[i] for i in range(NN)]
     sweep_merges = 0
@@ -906,6 +925,7 @@ def merging_function(ops, Wall, clu, st, tF, r_thresh=0.5, mode='ccg', check_dt=
             jj = jsort[j]
             if cmax[jj] < (ei_peel.MERGE_COS if use_ei else r_thresh):
                 break
+            union_known_ref = False  # set when the time-split rule already tested this union
             if use_ei:
                 ratio = float(ei_nrm[jj].item() / max(ei_nrm[kk].item(), 1e-9))
                 if not (0.67 <= ratio <= 1.5):
@@ -962,6 +982,37 @@ def merging_function(ops, Wall, clu, st, tF, r_thresh=0.5, mode='ccg', check_dt=
                                     'union_r12': float(union_r12),
                                     'shift_samples': int(dt_rescue),
                                 })
+                # Time-split merge (see TIME_SPLIT_SIM). Cheap tests first.
+                if (not is_ccg and time_split_merge
+                        and cmax[jj] >= TIME_SPLIT_SIM):
+                    denom_ts = mu[kk] + mu[jj]
+                    amp_ok = False
+                    if float(denom_ts.abs().min()) > 0:
+                        dmu_ts = 2 * (mu[kk] - mu[jj]) / denom_ts
+                        amp_ok = bool(dmu_ts.abs() < 0.2)
+                    if amp_ok:
+                        ratio_ts, expected_ts = CCG.coactivity(
+                            st0, st1, assume_sorted=times_sorted)
+                        if (expected_ts >= TIME_SPLIT_MIN_EXPECTED
+                                and ratio_ts < TIME_SPLIT_COACTIVITY):
+                            # Same union as the union-ACG veto below.
+                            dt_ts = (imax[kk] - imax[jj]).item()
+                            st1_union = np.array(st[idx, 0], copy=True)
+                            if dt_ts != 0 and check_dt and idx.size:
+                                st1_union -= dt_ts
+                            st_union = np.sort(np.concatenate((
+                                st[spike_idx[kk], 0] / ops['fs'],
+                                st1_union / ops['fs'])))
+                            union_ref, _, _ = CCG.check_CCG(
+                                st_union,
+                                acg_threshold=acg_threshold,
+                                ccg_threshold=ccg_threshold,
+                                assume_sorted=True,
+                            )
+                            if union_ref:
+                                is_ccg = True
+                                union_known_ref = True
+                                time_split_count += 1
             else:
                 # Zero-energy templates (empty Wall rows) → 0/0; treat as not
                 # mergeable on amplitude criterion (same as non-match).
@@ -975,7 +1026,7 @@ def merging_function(ops, Wall, clu, st, tF, r_thresh=0.5, mode='ccg', check_dt=
             if is_ccg:
                 dt = (imax[kk] - imax[jj]).item()
                 idx = spike_idx.get(jj, np.zeros(0, dtype=np.int64))
-                if final_merge_union_acg_veto:
+                if final_merge_union_acg_veto and not union_known_ref:
                     # Check the exact union that would be committed below:
                     # shift candidate samples in sample space first, then
                     # convert to seconds, matching `st[idx, 0] -= dt`.
@@ -1046,6 +1097,8 @@ def merging_function(ops, Wall, clu, st, tF, r_thresh=0.5, mode='ccg', check_dt=
         ops['final_merge_borderline_rescue_count'] = int(
             borderline_rescue_count)
         ops['final_merge_borderline_rescue_events'] = borderline_rescue_events
+        ops['final_merge_time_split_count'] = int(time_split_count)
+        logger.info(f'time-split merges: {time_split_count}')
 
     imap = np.cumsum((~is_merged).astype('int32')) - 1
     if imap.size > 0:

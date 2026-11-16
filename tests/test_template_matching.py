@@ -891,6 +891,184 @@ def test_merging_function_ccg_mode_matches_reference():
 
 
 # --------------------------------------------------------------------------
+# TIME-SPLIT MERGE (one neuron cut in time into two units)
+# --------------------------------------------------------------------------
+
+TS_FS = 20_000.0
+TS_DURATION = 750.0
+TS_SPLIT = 300.0
+
+
+def _time_split_case(seed=0, sim_b=None, scale_b=1.0, layout='split',
+                     b_multiunit=False):
+    """Two units over 750 s at 20 kHz. Unit 0 = A, unit 1 = B.
+
+    layout='split': one 10 Hz train with a 3 ms dead time, cut at 300 s:
+    A gets [0, 300) s, B gets [300, 750) s. layout='overlap': A and B are
+    two independent 10 Hz refractory trains over the whole recording.
+    sim_b sets B's zero-lag template similarity to A (None = identical);
+    scale_b scales B's template. b_multiunit adds a partner spike 0.8 ms
+    after 30 % of B's spikes (a train that is not refractory).
+    """
+    rng = np.random.default_rng(seed)
+    gen = torch.Generator().manual_seed(seed)
+    nC, nPC, nt = 4, 3, 21
+    Q, _ = torch.linalg.qr(torch.randn(nt, nPC, generator=gen))
+    W = Q.T.contiguous()                     # orthonormal PCs
+    a = torch.randn(nC * nPC, generator=gen)
+    a = a / a.norm()
+    if sim_b is None:
+        b = a.clone()
+    else:
+        c = torch.randn(nC * nPC, generator=gen)
+        c = c - (c @ a) * a
+        c = c / c.norm()
+        b = sim_b * a + (1 - sim_b ** 2) ** 0.5 * c
+    Wall = torch.stack((a, scale_b * b)).reshape(2, nC, nPC)
+
+    if layout == 'split':
+        full = _refractory_train(rng, 10.0, TS_DURATION, TS_FS)
+        st_a = full[full < TS_SPLIT * TS_FS]
+        st_b = full[full >= TS_SPLIT * TS_FS]
+    else:
+        st_a = _refractory_train(rng, 10.0, TS_DURATION, TS_FS)
+        st_b = _refractory_train(rng, 10.0, TS_DURATION, TS_FS)
+    if b_multiunit:
+        extra = rng.choice(st_b, size=int(0.3 * len(st_b)), replace=False)
+        st_b = np.sort(np.concatenate((st_b, extra + 16)))   # 16 samples = 0.8 ms
+
+    times = np.concatenate((st_a, st_b)).astype(np.float64)
+    clu = np.concatenate((np.zeros(len(st_a)), np.ones(len(st_b)))).astype(np.int32)
+    order = np.argsort(times, kind='stable')
+    st = np.zeros((len(times), 2), dtype=np.float64)
+    st[:, 0] = times[order]
+    st[:, 1] = clu[order]
+    clu = clu[order]
+    tF = torch.zeros((len(times), nC, nPC))
+    ops = {
+        'settings': {'acg_threshold': 0.2, 'ccg_threshold': 0.25},
+        'nt': nt,
+        'wPCA': W,
+        'fs': TS_FS,
+    }
+    return ops, Wall, clu, st, tF, st_a / TS_FS, st_b / TS_FS
+
+
+def _run_ts_merge(ops, Wall, clu, st, tF):
+    return merging_function(
+        ops, Wall.clone(), clu.copy(), st.copy(), tF.clone(),
+        r_thresh=0.5, mode='ccg', check_dt=True, device=torch.device('cpu'))
+
+
+def test_time_split_pair_is_merged(monkeypatch):
+    ops, Wall, clu, st, tF, sa, sb = _time_split_case()
+    # The fixture is the defect: the pair CCG test alone refuses it.
+    assert len(sa) > 2000 and len(sb) > 2000
+    assert not CCG.check_CCG(sa, sb)[1]
+    ratio, expected = CCG.coactivity(sa, sb)
+    assert ratio < 0.05 and expected > 1000
+
+    Ww, clu_out, _, st_out, _ = _run_ts_merge(ops, Wall, clu, st, tF)
+    assert len(np.unique(clu_out)) == 1
+    assert Ww.shape[0] == 1
+    assert torch.allclose(Ww[0], Wall[0], atol=1e-6)
+    assert ops['final_merge_time_split_count'] == 1
+    assert ops['final_merge_count'] == 1
+    np.testing.assert_array_equal(st_out, st)        # dt = 0: no time shift
+
+    # Check-only switch: the rule is off and the defect is back.
+    monkeypatch.setenv('KILOSORT_NO_TIME_SPLIT_MERGE', '1')
+    Ww, clu_out, _, _, _ = _run_ts_merge(ops, Wall, clu, st, tF)
+    assert len(np.unique(clu_out)) == 2
+    assert Ww.shape[0] == 2
+    assert ops['final_merge_time_split_count'] == 0
+
+
+def test_time_split_union_tested_once_with_union_veto(monkeypatch):
+    ops, Wall, clu, st, tF, _, _ = _time_split_case()
+    ops['settings']['final_merge_union_acg_veto'] = True
+    n_total = len(clu)
+    real_check = CCG.check_CCG
+    union_calls = []
+
+    def counting_check(st1, st2=None, **kwargs):
+        if st2 is None and len(st1) == n_total:
+            union_calls.append(1)
+        return real_check(st1, st2, **kwargs)
+
+    monkeypatch.setattr(CCG, 'check_CCG', counting_check)
+    Ww, clu_out, _, _, _ = _run_ts_merge(ops, Wall, clu, st, tF)
+    assert len(np.unique(clu_out)) == 1 and Ww.shape[0] == 1
+    assert ops['final_merge_time_split_count'] == 1
+    assert ops['final_merge_union_acg_veto_count'] == 0
+    assert len(union_calls) == 1
+
+
+def test_time_split_needs_template_similarity_0p9():
+    ops, Wall, clu, st, tF, _, _ = _time_split_case(sim_b=0.8)
+    sim = CCG.similarity(Wall, ops['wPCA'], nt=ops['nt'])[0, 1]
+    assert 0.5 <= sim < 0.9          # a candidate (>= r_thresh), below 0.9
+    Ww, clu_out, _, _, _ = _run_ts_merge(ops, Wall, clu, st, tF)
+    assert len(np.unique(clu_out)) == 2
+    assert Ww.shape[0] == 2
+    assert ops['final_merge_time_split_count'] == 0
+
+
+def test_time_split_needs_matching_amplitude():
+    ops, Wall, clu, st, tF, _, _ = _time_split_case(scale_b=1.5)
+    Ww, clu_out, _, _, _ = _run_ts_merge(ops, Wall, clu, st, tF)
+    assert len(np.unique(clu_out)) == 2
+    assert Ww.shape[0] == 2
+    assert torch.allclose(Ww, Wall)
+    assert ops['final_merge_time_split_count'] == 0
+
+
+def test_time_split_leaves_coactive_units_alone(monkeypatch):
+    ops, Wall, clu, st, tF, sa, sb = _time_split_case(layout='overlap')
+    ratio, expected = CCG.coactivity(sa, sb)
+    assert ratio > 0.8 and expected >= 50
+    got = _run_ts_merge(ops, Wall, clu, st, tF)
+    Ww, clu_out = got[0], got[1]
+    assert len(np.unique(clu_out)) == 2
+    assert Ww.shape[0] == 2
+    assert ops['final_merge_time_split_count'] == 0
+    # The rule never fires here, so the switch must not change any output.
+    monkeypatch.setenv('KILOSORT_NO_TIME_SPLIT_MERGE', '1')
+    _assert_merge_outputs_equal(_run_ts_merge(ops, Wall, clu, st, tF), got)
+
+
+def test_time_split_refuses_a_non_refractory_union():
+    ops, Wall, clu, st, tF, sa, sb = _time_split_case(b_multiunit=True)
+    assert np.mean(np.diff(sb) < 0.001) > 0.1        # many ISIs under 1 ms
+    ratio, expected = CCG.coactivity(sa, sb)
+    assert ratio < 0.25 and expected >= 50           # only the union test can refuse
+    assert not CCG.check_CCG(np.sort(np.concatenate((sa, sb))))[0]
+    Ww, clu_out, _, _, _ = _run_ts_merge(ops, Wall, clu, st, tF)
+    assert len(np.unique(clu_out)) == 2
+    assert Ww.shape[0] == 2
+    assert ops['final_merge_time_split_count'] == 0
+
+
+def test_coactivity_ratio_and_expected_count():
+    rng = np.random.default_rng(5)
+    s1 = _refractory_train(rng, 10.0, TS_DURATION, TS_FS) / TS_FS
+    s2 = _refractory_train(rng, 10.0, TS_DURATION, TS_FS) / TS_FS
+    ratio, expected = CCG.coactivity(s1, s2)
+    T = max(s1.max(), s2.max()) - min(s1.min(), s2.min())
+    n_far = 499                     # len(irange1) for nbins = 500
+    assert expected == pytest.approx(n_far * 1e-3 * len(s1) * len(s2) / T)
+    assert 0.8 <= ratio <= 1.2
+
+    full = _refractory_train(rng, 10.0, TS_DURATION, TS_FS) / TS_FS
+    ratio, expected = CCG.coactivity(full[full < TS_SPLIT], full[full >= TS_SPLIT])
+    assert ratio < 0.05 and expected > 1000
+
+    for e1, e2 in ((np.zeros(0), s2), (s1, np.zeros(0)), ([1.0], [1.0])):
+        ratio, expected = CCG.coactivity(e1, e2)
+        assert np.isnan(ratio) and expected == 0.0
+
+
+# --------------------------------------------------------------------------
 # COINCIDENCE MERGE
 # --------------------------------------------------------------------------
 
