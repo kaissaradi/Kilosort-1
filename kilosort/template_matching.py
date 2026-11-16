@@ -700,6 +700,19 @@ def physical_template_similarity(wa, wb, whitening_inv, W, WtW=None,
     return corr.max() if lag_index is None else corr[int(lag_index)]
 
 
+# Near-identical templates (final 'ccg' merge only).
+# The more alike two waveforms are, the less timing evidence a merge needs.
+# For a pair at or above this template similarity the main CCG test uses the
+# corrected pair count (CCG.check_CCG pair_count=True); below it the old test
+# applies. Measured on a ground truth: two fragments of one neuron, 317 and
+# 253 spikes, similarity 0.95 and 0.96, got old Q12 0.088 and 0.064 (a merge
+# needs < 0.05) and stayed split; the exact Poisson values are 0.025 and
+# 0.014. Pairs below 0.9 cannot be verified, and unrelated trains pass the
+# corrected test about 1 time in 20, so they keep the old test.
+# The time-split rule below uses the same similarity.
+NEAR_IDENTICAL_SIM = 0.9
+
+
 # Time-split merge (final 'ccg' merge only).
 # One neuron can end up as two units cut in time: unit A fires early in the
 # recording, unit B late, because the waveform changed slightly. Their CCG is
@@ -708,10 +721,10 @@ def physical_template_similarity(wa, wb, whitening_inv, W, WtW=None,
 # Measured on a real recording: four such pairs, template similarity
 # 0.94-0.97, amplitude ratio 0.99-1.03, R12 = 0.000, Q12 = 0.066-0.090, CCG
 # baseline 6-10 % of the independence expectation. Each stayed as two units.
-# Rule: merge such a pair when the templates match, the amplitudes agree, the
-# trains are not co-active, and the union is refractory.
+# Rule: merge such a pair when the templates match (similarity at least
+# NEAR_IDENTICAL_SIM), the amplitudes agree, the trains are not co-active, and
+# the union is refractory.
 # Check-only switch: KILOSORT_NO_TIME_SPLIT_MERGE=1 turns the rule off.
-TIME_SPLIT_SIM = 0.9             # template similarity needed
 TIME_SPLIT_COACTIVITY = 0.25     # CCG baseline / independence expectation must be below this
 TIME_SPLIT_MIN_EXPECTED = 50     # pairs expected in the far CCG range, so the ratio means something
 
@@ -874,8 +887,21 @@ def merging_function(ops, Wall, clu, st, tF, r_thresh=0.5, mode='ccg', check_dt=
     union_acg_veto_count = 0
     borderline_rescue_count = 0
     time_split_count = 0
+    pair_count_merges = 0
     borderline_rescue_events = []
     merge_members = [[i] for i in range(NN)]
+
+    def merge_union_seconds(kk, idx, dt):
+        # Sorted spike times (s) of unit kk plus the spikes idx of the
+        # candidate, shifted by dt samples: the exact union the merge below
+        # commits (shift in sample space first, then convert to seconds,
+        # matching `st[idx, 0] -= dt`).
+        st1_union = np.array(st[idx, 0], copy=True)
+        if dt != 0 and check_dt and idx.size:
+            st1_union -= dt
+        return np.sort(np.concatenate((
+            st[spike_idx[kk], 0] / ops['fs'], st1_union / ops['fs'])))
+
     sweep_merges = 0
     sweeps_done = 0
     while True:
@@ -925,7 +951,8 @@ def merging_function(ops, Wall, clu, st, tF, r_thresh=0.5, mode='ccg', check_dt=
             jj = jsort[j]
             if cmax[jj] < (ei_peel.MERGE_COS if use_ei else r_thresh):
                 break
-            union_known_ref = False  # set when the time-split rule already tested this union
+            union_known_ref = False  # set when the time-split or pair-count rule already tested this union
+            pair_count_only = False  # passed only because of the corrected pair count
             if use_ei:
                 ratio = float(ei_nrm[jj].item() / max(ei_nrm[kk].item(), 1e-9))
                 if not (0.67 <= ratio <= 1.5):
@@ -937,12 +964,42 @@ def merging_function(ops, Wall, clu, st, tF, r_thresh=0.5, mode='ccg', check_dt=
                     continue
                 idx = spike_idx[jj]
                 st1 = st_sec[idx]
+                # Near-identical templates: corrected pair count (see
+                # NEAR_IDENTICAL_SIM). Every other CCG call keeps the default.
+                near_identical = (not use_ei
+                                  and bool(cmax[jj] >= NEAR_IDENTICAL_SIM))
                 _, is_ccg, pair_r12 = CCG.check_CCG(
                     st0, st1,
                     acg_threshold=acg_threshold,
                     ccg_threshold=ccg_threshold,
                     assume_sorted=times_sorted,
+                    pair_count=near_identical,
                 )
+                if is_ccg and near_identical:
+                    # Old test only when the corrected one passed, to count
+                    # the merges that the pair count alone allows.
+                    pair_count_only = not CCG.check_CCG(
+                        st0, st1,
+                        acg_threshold=acg_threshold,
+                        ccg_threshold=ccg_threshold,
+                        assume_sorted=times_sorted,
+                    )[1]
+                    if pair_count_only:
+                        # A merge that only the pair count allows also needs a
+                        # refractory union, the guard of the time-split rule.
+                        # If the union fails, the rules below still apply.
+                        st_union = merge_union_seconds(
+                            kk, idx, (imax[kk] - imax[jj]).item())
+                        if CCG.check_CCG(
+                                st_union,
+                                acg_threshold=acg_threshold,
+                                ccg_threshold=ccg_threshold,
+                                assume_sorted=True,
+                        )[0]:
+                            union_known_ref = True
+                        else:
+                            is_ccg = False
+                            pair_count_only = False
                 if not is_ccg and borderline_rescue:
                     _, relaxed_ccg, relaxed_r12 = CCG.check_CCG(
                         st0, st1,
@@ -956,12 +1013,7 @@ def merging_function(ops, Wall, clu, st, tF, r_thresh=0.5, mode='ccg', check_dt=
                             lag_index=int(imax[jj].item()))
                         if physical_r >= borderline_template_r:
                             dt_rescue = (imax[kk] - imax[jj]).item()
-                            st1_union = np.array(st[idx, 0], copy=True)
-                            if dt_rescue != 0 and check_dt and idx.size:
-                                st1_union -= dt_rescue
-                            st_union = np.sort(np.concatenate((
-                                st[spike_idx[kk], 0] / ops['fs'],
-                                st1_union / ops['fs'])))
+                            st_union = merge_union_seconds(kk, idx, dt_rescue)
                             union_ref, _, union_r12 = CCG.check_CCG(
                                 st_union,
                                 acg_threshold=acg_threshold,
@@ -982,9 +1034,9 @@ def merging_function(ops, Wall, clu, st, tF, r_thresh=0.5, mode='ccg', check_dt=
                                     'union_r12': float(union_r12),
                                     'shift_samples': int(dt_rescue),
                                 })
-                # Time-split merge (see TIME_SPLIT_SIM). Cheap tests first.
+                # Time-split merge (see TIME_SPLIT_COACTIVITY). Cheap tests first.
                 if (not is_ccg and time_split_merge
-                        and cmax[jj] >= TIME_SPLIT_SIM):
+                        and cmax[jj] >= NEAR_IDENTICAL_SIM):
                     denom_ts = mu[kk] + mu[jj]
                     amp_ok = False
                     if float(denom_ts.abs().min()) > 0:
@@ -997,12 +1049,7 @@ def merging_function(ops, Wall, clu, st, tF, r_thresh=0.5, mode='ccg', check_dt=
                                 and ratio_ts < TIME_SPLIT_COACTIVITY):
                             # Same union as the union-ACG veto below.
                             dt_ts = (imax[kk] - imax[jj]).item()
-                            st1_union = np.array(st[idx, 0], copy=True)
-                            if dt_ts != 0 and check_dt and idx.size:
-                                st1_union -= dt_ts
-                            st_union = np.sort(np.concatenate((
-                                st[spike_idx[kk], 0] / ops['fs'],
-                                st1_union / ops['fs'])))
+                            st_union = merge_union_seconds(kk, idx, dt_ts)
                             union_ref, _, _ = CCG.check_CCG(
                                 st_union,
                                 acg_threshold=acg_threshold,
@@ -1027,15 +1074,8 @@ def merging_function(ops, Wall, clu, st, tF, r_thresh=0.5, mode='ccg', check_dt=
                 dt = (imax[kk] - imax[jj]).item()
                 idx = spike_idx.get(jj, np.zeros(0, dtype=np.int64))
                 if final_merge_union_acg_veto and not union_known_ref:
-                    # Check the exact union that would be committed below:
-                    # shift candidate samples in sample space first, then
-                    # convert to seconds, matching `st[idx, 0] -= dt`.
-                    st0_union = st[spike_idx[kk], 0] / ops['fs']
-                    st1_union = np.array(st[idx, 0], copy=True)
-                    if dt != 0 and check_dt and idx.size:
-                        st1_union -= dt
-                    st_union = np.sort(np.concatenate((
-                        st0_union, st1_union / ops['fs'])))
+                    # Check the exact union that would be committed below.
+                    st_union = merge_union_seconds(kk, idx, dt)
                     is_union_ref, _, _ = CCG.check_CCG(
                         st_union,
                         acg_threshold=acg_threshold,
@@ -1048,6 +1088,8 @@ def merging_function(ops, Wall, clu, st, tF, r_thresh=0.5, mode='ccg', check_dt=
                         continue
 
                 is_merged[jj] = 1
+                if pair_count_only:
+                    pair_count_merges += 1
                 if dt != 0 and check_dt and idx.size:
                     # Update tF and Wall with shifted features
                     tF, Wall = roll_features(W, tF, Ww, idx, jj, dt)
@@ -1099,6 +1141,8 @@ def merging_function(ops, Wall, clu, st, tF, r_thresh=0.5, mode='ccg', check_dt=
         ops['final_merge_borderline_rescue_events'] = borderline_rescue_events
         ops['final_merge_time_split_count'] = int(time_split_count)
         logger.info(f'time-split merges: {time_split_count}')
+        ops['final_merge_pair_count_merges'] = int(pair_count_merges)
+        logger.info(f'pair-count merges: {pair_count_merges}')
 
     imap = np.cumsum((~is_merged).astype('int32')) - 1
     if imap.size > 0:

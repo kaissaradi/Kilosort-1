@@ -80,6 +80,7 @@ python tools/run_full_sort.py --data chunk.bin --results-dir out/kilosort4 --pro
 | `KILOSORT_NO_COLLISION_UNITS=1` | Skip both collision steps: the filter that removes summed (collision) templates before the peel, and the final step that gives the spikes of a summed unit back to its two neurons. Changes the output. |
 | `KILOSORT_NO_PAIR_REFIT=1` | Skip the pair re-fit at the end of each peel batch (the joint fit that recovers the second spike of two correlated templates). Changes the output. |
 | `KILOSORT_NO_TIME_SPLIT_MERGE=1` | Final merge does not join two units that are one neuron cut in time (same template and amplitude, almost never active together, refractory together). Their CCG is nearly empty, so the CCG test alone refuses them. Changes the output. |
+| `KILOSORT_NO_CCG_PAIR_COUNT=1` | Final merge uses the old CCG test also for near-identical templates (similarity 0.9 or more). The old test halves the pair count of a cross-correlogram, which counts each pair once, so it uses half of the evidence; it kept a 317-spike fragment split from its neuron. Every other CCG test uses the old count anyway. Changes the output. |
 | `KILOSORT_TRACE_DIR=dir` | Save the spike table after each sorter stage. |
 | `KS4_DUMP_RESIDUAL=dir:batches` | Save the peel residual for the given batches. |
 

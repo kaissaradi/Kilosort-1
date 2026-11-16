@@ -5,7 +5,7 @@ from numba import njit
 import math
 from scipy.ndimage import gaussian_filter1d
 from scipy.stats import poisson
-from kilosort.CCG import compute_CCG, CCG_metrics
+from kilosort.CCG import compute_CCG, CCG_metrics, use_pair_count
 
 
 # Fixed histogram edges for bimod_score (stock linspace(-2, 2, 400)).
@@ -394,9 +394,13 @@ def _write_stats(rows):
 
 
 def check_CCG(st1, st2=None, nbins = 500, tbin  = 1/1000, assume_sorted=False,
-              split_ccg_threshold=SPLIT_CCG_THRESHOLD):
+              split_ccg_threshold=SPLIT_CCG_THRESHOLD, pair_count=False):
     # ACG path: reuse the same array. compute_CCG rebinds sorted views and does
     # not mutate spike times in place, so a defensive copy is wasted memory.
+    # pair_count=True asks for the corrected cross test (see
+    # CCG.use_pair_count); refractoriness() does not ask, so the tree gate is
+    # unchanged. Decided before st2 is replaced by st1 for the auto case.
+    cross = use_pair_count(st2 is not None, pair_count)
     if st2 is None:
         st2 = st1
     st1 = np.asarray(st1)
@@ -411,7 +415,8 @@ def check_CCG(st1, st2=None, nbins = 500, tbin  = 1/1000, assume_sorted=False,
                        assume_sorted=assume_sorted)
     if T == 0:
         return False, False
-    R12, Q12, Q00 = CCG_metrics(st1, st2, K, T,  nbins = nbins, tbin = tbin)
+    R12, Q12, Q00 = CCG_metrics(st1, st2, K, T,  nbins = nbins, tbin = tbin,
+                                cross=cross)
     is_refractory    = R12<.1  and (Q12<.2  or Q00<.25)
     cross_refractory = R12<split_ccg_threshold and (Q12<.05 or Q00<.25)
     # The veto's own numbers, for KS4_SPLIT_STATS. R12 is a ratio, so a pair

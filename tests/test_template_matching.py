@@ -6,6 +6,7 @@ from torch.nn.functional import conv1d
 
 from kilosort import CCG
 from kilosort.template_matching import (
+    NEAR_IDENTICAL_SIM,
     _coincidence_candidate_pairs,
     _matching_unit_cache,
     _peak_shared_fraction,
@@ -906,6 +907,9 @@ def _time_split_case(seed=0, sim_b=None, scale_b=1.0, layout='split',
     layout='split': one 10 Hz train with a 3 ms dead time, cut at 300 s:
     A gets [0, 300) s, B gets [300, 750) s. layout='overlap': A and B are
     two independent 10 Hz refractory trains over the whole recording.
+    layout='dealt': one ~5.9 Hz train with a 2 ms dead time whose spikes are
+    dealt at random, 7 % to B and the rest to A (a small fragment of one
+    neuron that is active all the time, the pair-count case).
     sim_b sets B's zero-lag template similarity to A (None = identical);
     scale_b scales B's template. b_multiunit adds a partner spike 0.8 ms
     after 30 % of B's spikes (a train that is not refractory).
@@ -930,6 +934,11 @@ def _time_split_case(seed=0, sim_b=None, scale_b=1.0, layout='split',
         full = _refractory_train(rng, 10.0, TS_DURATION, TS_FS)
         st_a = full[full < TS_SPLIT * TS_FS]
         st_b = full[full >= TS_SPLIT * TS_FS]
+    elif layout == 'dealt':
+        full = _refractory_train(rng, 5.9, TS_DURATION, TS_FS,
+                                 refractory_s=0.002)
+        in_b = rng.random(full.size) < 0.07
+        st_a, st_b = full[~in_b], full[in_b]
     else:
         st_a = _refractory_train(rng, 10.0, TS_DURATION, TS_FS)
         st_b = _refractory_train(rng, 10.0, TS_DURATION, TS_FS)
@@ -1047,6 +1056,110 @@ def test_time_split_refuses_a_non_refractory_union():
     assert len(np.unique(clu_out)) == 2
     assert Ww.shape[0] == 2
     assert ops['final_merge_time_split_count'] == 0
+
+
+# --------------------------------------------------------------------------
+# PAIR-COUNT MERGE (near-identical templates use the corrected CCG test)
+# --------------------------------------------------------------------------
+
+def _no_pair_count_switches(monkeypatch):
+    monkeypatch.delenv('KILOSORT_NO_CCG_PAIR_COUNT', raising=False)
+
+
+def test_near_identical_fragment_is_merged_by_pair_count(monkeypatch):
+    _no_pair_count_switches(monkeypatch)
+    ops, Wall, clu, st, tF, sa, sb = _time_split_case(layout='dealt')
+    assert (len(sa), len(sb)) == (4042, 304)
+    assert CCG.similarity(Wall, ops['wPCA'], nt=ops['nt'])[0, 1] >= NEAR_IDENTICAL_SIM
+    # The fixture is the defect: the old pair test refuses it, the corrected
+    # one passes, and the trains are co-active (the time-split rule is out).
+    K, T = CCG.compute_CCG(sa, sb)
+    R12, q_old, _ = CCG.CCG_metrics(sa, sb, K, T, nbins=500, tbin=1/1000)
+    _, q_new, _ = CCG.CCG_metrics(sa, sb, K, T, nbins=500, tbin=1/1000,
+                                  cross=True)
+    print(f'\ndealt fragment 4042/304: R12={R12:.3f} '
+          f'Q12 old={q_old:.4f} new={q_new:.4f}')
+    assert R12 == 0 and q_old > 0.07 and q_new < 0.04
+    assert CCG.coactivity(sa, sb)[0] > 0.8
+
+    Ww, clu_out, _, st_out, _ = _run_ts_merge(ops, Wall, clu, st, tF)
+    assert len(np.unique(clu_out)) == 1 and Ww.shape[0] == 1
+    assert ops['final_merge_pair_count_merges'] == 1
+    assert ops['final_merge_count'] == 1
+    assert ops['final_merge_time_split_count'] == 0
+    np.testing.assert_array_equal(st_out, st)        # dt = 0: no time shift
+
+    # Off switch: the old test, and the neuron stays split.
+    monkeypatch.setenv('KILOSORT_NO_CCG_PAIR_COUNT', '1')
+    Ww, clu_out, _, _, _ = _run_ts_merge(ops, Wall, clu, st, tF)
+    assert len(np.unique(clu_out)) == 2 and Ww.shape[0] == 2
+    assert ops['final_merge_pair_count_merges'] == 0
+    assert ops['final_merge_count'] == 0
+
+
+def test_pair_count_needs_near_identical_templates(monkeypatch):
+    _no_pair_count_switches(monkeypatch)
+    ops, Wall, clu, st, tF, _, _ = _time_split_case(layout='dealt', sim_b=0.8)
+    sim = CCG.similarity(Wall, ops['wPCA'], nt=ops['nt'])[0, 1]
+    assert 0.5 <= sim < NEAR_IDENTICAL_SIM   # a candidate, below 0.9
+    Ww, clu_out, _, _, _ = _run_ts_merge(ops, Wall, clu, st, tF)
+    assert len(np.unique(clu_out)) == 2 and Ww.shape[0] == 2
+    assert ops['final_merge_pair_count_merges'] == 0
+    assert ops['final_merge_count'] == 0
+
+
+def test_pair_count_merge_tests_union_once_with_union_veto(monkeypatch):
+    """The pair-count guard tests the union; the veto does not repeat it."""
+    _no_pair_count_switches(monkeypatch)
+    ops, Wall, clu, st, tF, _, _ = _time_split_case(layout='dealt')
+    ops['settings']['final_merge_union_acg_veto'] = True
+    n_total = len(clu)
+    real_check = CCG.check_CCG
+    union_calls = []
+
+    def counting_check(st1, st2=None, **kwargs):
+        if st2 is None and len(st1) == n_total:
+            union_calls.append(1)
+        return real_check(st1, st2, **kwargs)
+
+    monkeypatch.setattr(CCG, 'check_CCG', counting_check)
+    Ww, clu_out, _, _, _ = _run_ts_merge(ops, Wall, clu, st, tF)
+    assert len(np.unique(clu_out)) == 1 and Ww.shape[0] == 1
+    assert ops['final_merge_pair_count_merges'] == 1
+    assert ops['final_merge_union_acg_veto_count'] == 0
+    assert len(union_calls) == 1
+
+
+def test_pair_count_merge_needs_a_refractory_union(monkeypatch):
+    """A pair that only the pair count would merge, with a union that is not
+    refractory, stays split. A natural fixture for this is hard to make, so
+    CCG.check_CCG is replaced: the two-train call passes with pair_count=True
+    and fails without it (a pair-count-only pass), and the one-train call on
+    the full union says not refractory. The per-unit ACG calls are real.
+    The union-ACG veto is off (the default): the guard works without it."""
+    _no_pair_count_switches(monkeypatch)
+    ops, Wall, clu, st, tF, _, _ = _time_split_case(layout='dealt')
+    n_total = len(clu)
+    real_check = CCG.check_CCG
+    union_calls = []
+
+    def fake_check(st1, st2=None, **kwargs):
+        if st2 is not None:
+            return True, bool(kwargs.get('pair_count')), 0.0
+        if len(st1) == n_total:
+            union_calls.append(1)
+            return False, False, 1.0
+        return real_check(st1, st2, **kwargs)
+
+    monkeypatch.setattr(CCG, 'check_CCG', fake_check)
+    Ww, clu_out, _, _, _ = _run_ts_merge(ops, Wall, clu, st, tF)
+    assert len(np.unique(clu_out)) == 2 and Ww.shape[0] == 2
+    assert ops['final_merge_pair_count_merges'] == 0
+    assert ops['final_merge_count'] == 0
+    assert ops['final_merge_time_split_count'] == 0
+    # Tested once, from A's side: B (304 spikes) is not refractory by its own
+    # ACG, so it never starts a merge.
+    assert len(union_calls) == 1
 
 
 def test_coactivity_ratio_and_expected_count():

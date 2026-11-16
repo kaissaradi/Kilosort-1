@@ -1,8 +1,11 @@
+import os
+
 from numba import njit
 import numpy as np
 import torch
 from torch.nn.functional import conv1d
 import math 
+from scipy.special import pdtr
 from tqdm import trange 
 
 # cache=True: measured ~1.0 s of LLVM compilation inside swarmsplitter.split
@@ -47,7 +50,7 @@ def compute_CCG(st1, st2, tbin = 1/1000, nbins = 500,
     return K, T
 
 #@njit()
-def CCG_metrics(st1, st2, K, T, nbins=None, tbin=None):
+def CCG_metrics(st1, st2, K, T, nbins=None, tbin=None, cross=False):
     irange1 = np.hstack((np.arange(1,nbins//2), np.arange(3*nbins//2, 2*nbins)))
     irange2 = np.arange(nbins-50, nbins-10)
     irange3 = np.arange(nbins+10, nbins+50)
@@ -70,10 +73,26 @@ def CCG_metrics(st1, st2, K, T, nbins=None, tbin=None):
         Ri0 = K[irange].sum() / (2*i*tbin*len(st1)*len(st2)/T)
         Ri[i-1] = Ri0
 
-        n = K[irange].sum()/2
-        lam = Q00 * i
+        # An auto-correlogram counts each pair of spikes twice, at +lag and at
+        # -lag, so half the window sum is the number of pairs. A
+        # cross-correlogram counts each pair once, so the whole sum is the
+        # number of pairs and its expectation is 2*i*Q00. The old code halved
+        # both and so used half of the evidence for two different trains. On
+        # a ground truth, a 317-spike fragment of a 4103-spike neuron with no
+        # coincidence in the window got Q12 = 0.088 (merge needs < 0.05); the
+        # exact Poisson value for the same counts is 0.025.
+        # Callers ask for cross=True only through use_pair_count (opt-in).
+        # pdtr(n, lam) is the Poisson lower tail P(X <= n), the same value as
+        # scipy.stats.poisson.cdf for integer n but about 75 times faster.
+        if cross:
+            n = K[irange].sum()
+            lam = 2 * Q00 * i
+            p = 1.0 if lam == 0 else pdtr(n, lam)
+        else:
+            n = K[irange].sum()/2
+            lam = Q00 * i
 
-        p = 1/2 * (1 + math.erf((n-lam)/(1e-10 + 2*lam)**.5))
+            p = 1/2 * (1 + math.erf((n-lam)/(1e-10 + 2*lam)**.5))
 
         Qi[i-1] = p
 
@@ -88,8 +107,19 @@ def CCG_metrics(st1, st2, K, T, nbins=None, tbin=None):
     #print('%4.2f, %4.2f, %4.2f'%(R00, Q12, R12))
     return R12, Q12, Q00
 
+def use_pair_count(two_trains, pair_count):
+    """Whether check_CCG uses the corrected cross test (CCG_metrics cross=True).
+
+    Only for two different trains, and only when the caller opts in with
+    pair_count=True. The default is the old halved test for every caller.
+    KILOSORT_NO_CCG_PAIR_COUNT=1 turns the corrected test off everywhere.
+    """
+    if not two_trains or os.environ.get('KILOSORT_NO_CCG_PAIR_COUNT'):
+        return False
+    return bool(pair_count)
+
 def check_CCG(st1, st2=None, nbins = 500, tbin  = 1/1000, acg_threshold=0.2,
-              ccg_threshold=0.25, assume_sorted=False):
+              ccg_threshold=0.25, assume_sorted=False, pair_count=False):
     # NOTE: The default `acg_threshold=0.2` is different from the value of 0.1
     #       used for the Kilosort4 paper. We felt this better reflects common
     #       practice for determining 'good' units, but you can set
@@ -97,6 +127,9 @@ def check_CCG(st1, st2=None, nbins = 500, tbin  = 1/1000, acg_threshold=0.2,
     # ACG path: reuse the same array. compute_CCG rebinds sorted views and does
     # not mutate spike times in place, so a defensive copy is wasted memory.
     st1 = np.asarray(st1)
+    # pair_count=True asks for the corrected cross test (see use_pair_count).
+    # Decided before st2 is replaced by st1 for the auto case.
+    cross = use_pair_count(st2 is not None, pair_count)
     if st2 is None:
         st2 = st1
     else:
@@ -108,7 +141,8 @@ def check_CCG(st1, st2=None, nbins = 500, tbin  = 1/1000, acg_threshold=0.2,
                        assume_sorted=assume_sorted)
     if T == 0:
         return False, False, np.nan
-    R12, Q12, Q00 = CCG_metrics(st1, st2, K, T,  nbins = nbins, tbin = tbin)
+    R12, Q12, Q00 = CCG_metrics(st1, st2, K, T,  nbins = nbins, tbin = tbin,
+                                cross=cross)
     is_refractory    = R12<acg_threshold  and (Q12<.2)#  or Q00<.25)
     cross_refractory = R12<ccg_threshold and (Q12<.05)# or Q00<.25)
     return is_refractory, cross_refractory, R12
