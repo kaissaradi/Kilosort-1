@@ -107,12 +107,13 @@ NTRY = 100
 _CHOICE = None
 
 
-def _fast_loop(Xg, niter, seed, device):
+def _fast_loop(Xg, niter, seed, device, return_unassigned=False):
     """The stock loop with the four changes in the module docstring.
 
     Returns (iclust, n_pos_final). n_pos_final < NTRY means stock would have
     drawn fewer than NTRY candidates somewhere, or broken out early, and the
-    result must be discarded.
+    result must be discarded. With return_unassigned=True a third element is
+    appended: the bool mask of rows no seed ever took (see _unassigned).
     """
     vtot = torch.norm(Xg, 2, dim=1)**2
 
@@ -144,7 +145,20 @@ def _fast_loop(Xg, niter, seed, device):
     # The whole guard, once. See note 1 for why the final count bounds every
     # count the loop passed through.
     n_pos_final = torch.count_nonzero(torch.relu(vtot - vexp0))
+    if return_unassigned:
+        return iclust, n_pos_final, _unassigned(vexp0)
     return iclust, n_pos_final
+
+
+def _unassigned(vexp0):
+    """Rows that no seed ever took: their label 0 was never written.
+
+    vexp0 starts at 0 and is written only where vexp > vexp0 (note 1 above),
+    so every written value is strictly positive and an entry is still 0
+    exactly when its row was never written. Read once, after the loop, from
+    the final vexp0 -- no per-iteration state and nothing inside the graph.
+    """
+    return vexp0 == 0
 
 
 # ---------------------------------------------------------------------------
@@ -211,12 +225,13 @@ def _draw_noise(niter, n_spikes, device):
     return Q
 
 
-def _graph_loop(Xg, niter, seed, device):
+def _graph_loop(Xg, niter, seed, device, return_unassigned=False):
     """_fast_loop with the iteration body captured in a CUDA graph.
 
     Same arithmetic and same random draws; see the block comment above for why
     each departure from _fast_loop is the same computation. Returns
-    (iclust, n_pos_final) exactly as _fast_loop does.
+    (iclust, n_pos_final) exactly as _fast_loop does, plus the unassigned mask
+    when return_unassigned=True (computed after the replays, outside the graph).
     """
     global _POOL, _CAPTURE_STREAM, _PREV_GRAPH
 
@@ -308,6 +323,8 @@ def _graph_loop(Xg, niter, seed, device):
         g.replay()
 
     n_pos_final = torch.count_nonzero(torch.relu(vtot - vexp0))
+    if return_unassigned:
+        return iclust, n_pos_final, _unassigned(vexp0)
     return iclust, n_pos_final
 
 
@@ -327,13 +344,14 @@ def _eligible(Xg, niter, device):
     return True
 
 
-def try_run(Xg, niter, seed, device, stock_loop):
+def try_run(Xg, niter, seed, device, stock_loop, return_unassigned=False):
     """Run the fast loop if it can be shown to give stock's answer.
 
     Returns iclust, or None to tell the caller to run its own stock body.
     `stock_loop` is called only once per process, to validate the first result;
     it must be a zero-argument callable returning stock's iclust for this same
-    input.
+    input. With return_unassigned=True a success returns (iclust, unassigned)
+    instead, unassigned being the bool mask of rows no seed ever took.
     """
     global _CHOICE, _GRAPH_CHOICE
 
@@ -349,11 +367,16 @@ def try_run(Xg, niter, seed, device, stock_loop):
         logger.info('kmeans_plusplus CUDA graph disabled by '
                     'KILOSORT_NO_KPP_GRAPH; using the ungraphed loop')
     use_graph = _GRAPH_CHOICE is not False
+    # The mask is a third return value only when asked for, so the default
+    # call is the same call it always was.
+    unassigned = None
     try:
         if use_graph:
-            iclust, n_pos_final = _graph_loop(Xg, niter, seed, device)
+            out = _graph_loop(Xg, niter, seed, device,
+                              return_unassigned=return_unassigned)
         else:
-            iclust, n_pos_final = _fast_loop(Xg, niter, seed, device)
+            out = _fast_loop(Xg, niter, seed, device,
+                             return_unassigned=return_unassigned)
     except RuntimeError as e:
         if use_graph:
             # Capture can fail for reasons that have nothing to do with this
@@ -364,7 +387,8 @@ def try_run(Xg, niter, seed, device, stock_loop):
             logger.info(f'kmeans_plusplus CUDA graph unavailable, using the '
                         f'ungraphed loop: {e}')
             try:
-                iclust, n_pos_final = _fast_loop(Xg, niter, seed, device)
+                out = _fast_loop(Xg, niter, seed, device,
+                                 return_unassigned=return_unassigned)
             except RuntimeError as e2:
                 logger.debug(f'fast kmeans_plusplus fell back: {e2}')
                 return None
@@ -374,6 +398,10 @@ def try_run(Xg, niter, seed, device, stock_loop):
             # so this is the same fallback as n_pos_final < NTRY.
             logger.debug(f'fast kmeans_plusplus fell back: {e}')
             return None
+    if return_unassigned:
+        iclust, n_pos_final, unassigned = out
+    else:
+        iclust, n_pos_final = out
 
     if int(n_pos_final) < NTRY:
         logger.debug(
@@ -404,4 +432,6 @@ def try_run(Xg, niter, seed, device, stock_loop):
                 f'differ from the stock loop on this device')
             return None
 
+    if return_unassigned:
+        return iclust, unassigned
     return iclust

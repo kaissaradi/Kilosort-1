@@ -202,6 +202,78 @@ def _counts_into(buf, idx_flat, ones, pen_row, pen_col, scale):
     return buf
 
 
+# Rows k-means++ never assigned: [rows whose label the graph step changed,
+# rows clustered from k-means++ labels]. run() resets it and logs it once.
+_UNASSIGNED_STATS = [0, 0]
+
+# Upper bound on the (rows x nclust) vote buffer in _relabel_unassigned.
+_RELABEL_CHUNK_BYTES = 200 * 2**20
+
+
+def _relabel_unassigned(iclust, unassigned, kn, nsub, nclust):
+    """Give the rows no k-means++ seed took the label their graph nodes hold.
+
+    kmeans_plusplus starts every row at label 0 and overwrites it only when a
+    seed explains the row better than before, so a row no seed ever explains
+    keeps 0 -- the label of seed 0's own rows. Two unrelated groups then start
+    with one label, and the alternating assignment in cluster() never separates
+    groups that start together. Measured on a real centre: ~5,900 of 54,616
+    rows (low-amplitude spikes of one neuron) shared label 0 with 614 rows of a
+    different neuron, and the tree got one leaf holding both.
+
+    a. each subset node takes the majority label of the ASSIGNED rows that
+       point to it (one vote per edge r -> kn[r, k]); ties go to the lowest
+       label, and a node no assigned row points to has no label;
+    b. each unassigned row takes the majority label of its neighbour nodes that
+       have one (ties: lowest label). A row with no such neighbour keeps 0,
+       which is what stock gives it.
+
+    Plain neighbour votes, no modularity penalty: this only picks a starting
+    label, the alternating loop does the rest. Returns (new iclust, number of
+    rows whose label changed); iclust's dtype and device are kept.
+    """
+    device = iclust.device
+    n_spikes = kn.shape[0]
+    if n_spikes == 0:
+        return iclust, 0
+    lab = iclust.long()
+    kn = kn.long()
+    # Column nclust is a sink for votes that must not count, so no boolean
+    # indexing (and no host sync) is needed to drop them.
+    width = nclust + 1
+
+    # a. node labels from the assigned rows
+    src = torch.where(unassigned, torch.full_like(lab, nclust), lab)
+    flat = (kn * width + src.unsqueeze(-1)).reshape(-1)
+    votes = torch.bincount(flat, minlength=nsub * width).view(nsub, width)
+    votes = votes[:, :nclust]
+    node_has = votes.sum(1) > 0
+    node_label = torch.argmax(votes, 1)
+    del votes, flat, src
+
+    # b. unassigned rows from their labelled neighbour nodes, in chunks
+    rows = torch.nonzero(unassigned).squeeze(1)
+    n_u = int(rows.numel())
+    if n_u == 0:
+        return iclust, 0
+    chunk = max(1, _RELABEL_CHUNK_BYTES // (8 * width))
+    new = iclust.clone()
+    for i in range(0, n_u, chunk):
+        r = rows[i:i + chunk]
+        nb = kn[r]
+        lab_nb = torch.where(node_has[nb], node_label[nb],
+                             torch.full_like(nb, nclust))
+        local = torch.arange(r.numel(), device=device).unsqueeze(-1)
+        flat = (local * width + lab_nb).reshape(-1)
+        v = torch.bincount(flat, minlength=r.numel() * width)
+        v = v.view(r.numel(), width)[:, :nclust]
+        has = v.sum(1) > 0
+        pick = torch.where(has, torch.argmax(v, 1), lab[r])
+        new[r] = pick.to(new.dtype)
+    n_changed = int((new[rows] != iclust[rows]).sum())
+    return new, n_changed
+
+
 # Iterations at which the alternating-assignment loop's partition is captured
 # for KS4_CLUSTER_TRACE. The loop starts at `nclust` k-means++ seeds and
 # collapses; the final labels are 12.6% refractorily impossible and nothing
@@ -212,7 +284,7 @@ _SNAP_ITERS = (0, 1, 2, 3, 5, 7, 10, 15, 25, 50, 100)
 
 def cluster(Xd, iclust=None, kn=None, M=None, nskip=1, n_neigh=10, max_sub=25000,
             nclust=200, seed=1, niter=200, lam=0, device=torch.device('cuda'),
-            verbose=False, snapshots=None):
+            verbose=False, snapshots=None, relabel_unassigned=True):
     # Numerically exact rewrite of the alternating-assignment loop:
     # scatter_add_ into two preallocated float64 buffers replaces the per-call
     # COO build/coalesce/densify (float64 matches the promotion stock gets
@@ -220,6 +292,12 @@ def cluster(Xd, iclust=None, kn=None, M=None, nskip=1, n_neigh=10, max_sub=25000
     # loop exits early once iclust reaches a fixed point -- the map
     # iclust -> isub -> iclust is deterministic, so every later iteration is
     # a no-op.
+    #
+    # relabel_unassigned: when the labels come from kmeans_plusplus, rows that
+    # no seed ever took are given their graph neighbours' label before the
+    # loop (see _relabel_unassigned); without it they share label 0 with seed
+    # 0's rows. iclust_init is returned AFTER that step. The check-only switch
+    # KILOSORT_NO_UNASSIGNED_RELABEL=1 restores the old labels.
     if kn is None:
         # kn: n_spikes by n_neigh with integer indices into the spike subset
         #     used for neighbor-finding determined by nskip.
@@ -249,8 +327,20 @@ def cluster(Xd, iclust=None, kn=None, M=None, nskip=1, n_neigh=10, max_sub=25000
     nsub = M.shape[1]  # number of spikes in neighbor-finding subset
 
     if iclust is None:
-        iclust_init =  kmeans_plusplus(Xg, niter=nclust, seed=seed,
-                                       device=device, verbose=verbose)
+        relabel = (relabel_unassigned and
+                   not os.environ.get('KILOSORT_NO_UNASSIGNED_RELABEL'))
+        if relabel:
+            iclust_init, unassigned = kmeans_plusplus(
+                Xg, niter=nclust, seed=seed, device=device, verbose=verbose,
+                return_unassigned=True)
+            iclust_init, n_changed = _relabel_unassigned(
+                iclust_init, unassigned, kn, nsub, nclust)
+            del unassigned
+            _UNASSIGNED_STATS[0] += n_changed
+        else:
+            iclust_init =  kmeans_plusplus(Xg, niter=nclust, seed=seed,
+                                           device=device, verbose=verbose)
+        _UNASSIGNED_STATS[1] += n_spikes
         iclust = iclust_init.clone()
     else:
         iclust_init = iclust.clone()
@@ -318,8 +408,14 @@ def cluster(Xd, iclust=None, kn=None, M=None, nskip=1, n_neigh=10, max_sub=25000
 
 
 def kmeans_plusplus(Xg, niter=200, seed=1, device=torch.device('cuda'),
-                    verbose=False):
+                    verbose=False, return_unassigned=False):
     """k-means++ seeding. 44.5% of clustering_qr.run's time lives below here.
+
+    return_unassigned=True returns (iclust, unassigned) instead of iclust:
+    `unassigned` is a bool tensor on `device`, True for rows that no seed ever
+    explained better than the previous ones. Those rows keep the initial label
+    0, which is also the label of seed 0's own rows, so the two cannot be told
+    apart from iclust alone. Labels and RNG use are the same either way.
 
     That share used to read "78-87%" and was stale: re-measured 2026-09-06 by
     wrapping whole functions over a real sort, run() splits as kmeans_plusplus
@@ -334,6 +430,10 @@ def kmeans_plusplus(Xg, niter=200, seed=1, device=torch.device('cuda'),
     """
     def stock():
         return _kmeans_plusplus_stock(Xg, niter, seed, device, verbose)
+
+    def stock_full():
+        return _kmeans_plusplus_stock(Xg, niter, seed, device, verbose,
+                                      return_unassigned=return_unassigned)
 
     # Both paths below call torch.manual_seed(seed) and np.random.seed(seed),
     # which reseed the PROCESS generators -- once per cluster centre, so a few
@@ -352,10 +452,11 @@ def kmeans_plusplus(Xg, niter=200, seed=1, device=torch.device('cuda'),
     cuda_states = (torch.cuda.get_rng_state_all()
                    if torch.cuda.is_available() else None)
     try:
-        fast = fast_kpp.try_run(Xg, niter, seed, device, stock)
+        fast = fast_kpp.try_run(Xg, niter, seed, device, stock,
+                                return_unassigned=return_unassigned)
         if fast is not None:
             return fast
-        return stock()
+        return stock_full()
     finally:
         torch.random.set_rng_state(torch_state)
         np.random.set_state(numpy_state)
@@ -364,7 +465,7 @@ def kmeans_plusplus(Xg, niter=200, seed=1, device=torch.device('cuda'),
 
 
 def _kmeans_plusplus_stock(Xg, niter=200, seed=1, device=torch.device('cuda'),
-                           verbose=False):
+                           verbose=False, return_unassigned=False):
     # Xg is number of spikes by number of features.
     # We are finding cluster centroids and assigning each spike to a centroid.
     vtot = torch.norm(Xg, 2, dim=1)**2
@@ -467,6 +568,11 @@ def _kmeans_plusplus_stock(Xg, niter=200, seed=1, device=torch.device('cuda'),
     #     vexp = 2 * Xg[ii*nblock:(ii+1)*nblock] @ mu.T - (mu**2).sum(1)
     #     iclust[ii*nblock:(ii+1)*nblock] = torch.argmax(vexp, dim=-1)
 
+    if return_unassigned:
+        # vexp0 is written only where vexp > vexp0 >= 0, so a row still at 0
+        # was never written: no seed took it, and its label 0 is the initial
+        # value, not seed 0. Same test as fast_kpp._unassigned.
+        return iclust, vexp0 == 0
     return iclust
 
 
@@ -660,6 +766,8 @@ def get_nearest_centers(xy, xcent, ycent):
 
 def run(ops, st, tF, mode='template', device=torch.device('cuda'),
         progress_bar=None, clear_cache=False, verbose=False):
+
+    _UNASSIGNED_STATS[:] = [0, 0]
 
     if mode == 'template':
         xy, iC = xy_templates(ops)
@@ -903,6 +1011,11 @@ def run(ops, st, tF, mode='template', device=torch.device('cuda'),
         raise
     finally:
         cpu_pool.shutdown(wait=False)
+
+    logger.info(f'unexplained seed rows relabelled: {_UNASSIGNED_STATS[0]} '
+                f'of {_UNASSIGNED_STATS[1]} spikes'
+                + (' (off: KILOSORT_NO_UNASSIGNED_RELABEL)'
+                   if os.environ.get('KILOSORT_NO_UNASSIGNED_RELABEL') else ''))
 
     if nearby_chans_empty == total_centers:
         raise ValueError(
