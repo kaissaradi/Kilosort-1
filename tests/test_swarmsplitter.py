@@ -264,6 +264,140 @@ def test_split_with_sorted_meta_runs():
     assert len(xt2) <= len(xtree)
 
 
+def test_size_aware_split_one_gaussian_vs_small_distinct_group():
+    from kilosort.swarmsplitter import _size_aware_split
+
+    rng = np.random.default_rng(0)
+    # One neuron cut at random: no split.
+    x = rng.standard_normal(300)
+    labels = rng.choice([-1, 1], size=300)
+    assert not _size_aware_split(x, labels)
+    # A 90-spike neuron 4 SD from a 3000-spike one: split.
+    x = np.concatenate([rng.standard_normal(3000), 4 + rng.standard_normal(90)])
+    labels = np.r_[-np.ones(3000), np.ones(90)]
+    assert _size_aware_split(x, labels)
+
+
+_NODE_TREE = np.array([[0, 1, 2]], dtype=np.int32)
+_NODE_CLUS = [[0], [1], [0, 1]]
+
+
+def _old_insample_score(Xd, labels):
+    """The pre-fix check_split, written out: in-sample ridge fit + bimod_score."""
+    Xs = Xd.copy()
+    Xs[:, -1] = 1
+    pos, neg = labels > 0, labels < 0
+    n = float(labels.shape[0])
+    w = np.empty((Xs.shape[0], 1), dtype=np.float64)
+    w[pos, 0] = np.count_nonzero(neg) / n
+    w[neg, 0] = np.count_nonzero(pos) / n
+    Xw = Xs * w
+    CC = Xs.T @ Xw + .01 * np.eye(Xs.shape[1])
+    xproj = Xs @ np.linalg.solve(CC, labels @ Xw)
+    return xproj, bimod_score(xproj)
+
+
+def _split_test_inputs():
+    rng = np.random.default_rng(0)
+    # 60 spikes of one neuron in 30-D: the in-sample fit separates noise.
+    one = (rng.standard_normal((60, 30)), np.repeat([0, 1], 30))
+    # 90 spikes 4 SD from 3000 on one feature: the old score misses them.
+    two = rng.standard_normal((3090, 10))
+    two[3000:, 0] += 4
+    return one, (two, np.r_[np.zeros(3000, int), np.ones(90, int)])
+
+
+def test_check_split_heldout_fixes_both_failures(monkeypatch):
+    monkeypatch.delenv('KILOSORT_NO_HELDOUT_SPLIT', raising=False)
+    one, two = _split_test_inputs()
+    assert check_split(one[0], 0, _NODE_TREE, one[1], _NODE_CLUS)[1] < .6
+    assert check_split(two[0], 0, _NODE_TREE, two[1], _NODE_CLUS)[1] >= .6
+
+
+def test_no_heldout_split_switch_restores_insample_test(monkeypatch):
+    monkeypatch.setenv('KILOSORT_NO_HELDOUT_SPLIT', '1')
+    one, two = _split_test_inputs()
+    for Xd, iclust in (one, two):
+        labels = 2 * (iclust == 0) - 1          # leaf 0 is the + side
+        x_ref, s_ref = _old_insample_score(Xd, labels)
+        x_got, s_got = check_split(Xd, 0, _NODE_TREE, iclust, _NODE_CLUS)
+        assert s_got == s_ref
+        np.testing.assert_array_equal(x_got, x_ref)
+    # ... and the old test does make both mistakes on these inputs.
+    assert check_split(one[0], 0, _NODE_TREE, one[1], _NODE_CLUS)[1] >= .6
+    assert check_split(two[0], 0, _NODE_TREE, two[1], _NODE_CLUS)[1] < .6
+
+
+def _timing_node(gain2, sparse=True):
+    """One merge node whose timing test keeps it merged; half 2 scaled by gain2.
+
+    sparse: 2 x 20 spikes 2.5 s apart, so the CCG holds no pairs and the
+    node is kept merged only by the Q00 < .25 clause (too few spikes).
+    Otherwise one 50 Hz train with a 3 ms dead time cut in two: a real
+    refractory dip, kept merged by the Q12 < .05 clause.
+    """
+    rng = np.random.default_rng(5)
+    if sparse:
+        meta = 1.0 + 2.5 * np.arange(40)
+    else:
+        meta = np.cumsum(0.003 + rng.exponential(0.017, size=5000))
+    n = meta.size
+    iclust = np.tile([0, 1], n // 2).astype(np.int64)
+    Xd = np.zeros((n, 10))
+    Xd[:, 0] = 5.0
+    Xd[:, :9] += 0.1 * rng.standard_normal((n, 9))
+    Xd[iclust == 1, :9] *= gain2
+    # Last column is excluded from the norm: make it differ wildly.
+    Xd[:, -1] = np.where(iclust == 1, 100.0, 1.0)
+    tstat = np.array([[0.5, 0.0, 0.5]])
+    return Xd, tstat, iclust, meta
+
+
+def _run_timing_node(monkeypatch, gain2, sparse=True):
+    import kilosort.swarmsplitter as sw
+
+    calls = []
+
+    def spy(*args, **kwargs):          # bimodality gate: always says split
+        calls.append(1)
+        return np.zeros(0), 1.0
+
+    monkeypatch.setattr(sw, 'check_split', spy)
+    Xd, tstat, iclust, meta = _timing_node(gain2, sparse)
+    xt, _ = sw.split(Xd, _NODE_TREE.copy(), tstat, iclust, _NODE_CLUS,
+                     meta=meta)
+    L = dict(sw._LAST_CCG)
+    assert L['R12'] < sw.SPLIT_CCG_THRESHOLD
+    if sparse:
+        assert L['Q12'] >= .05 and L['Q00'] < .25
+    else:
+        assert L['Q12'] < .05
+    nrm = np.linalg.norm(Xd[:, :-1], axis=1)
+    dp = sw._amp_dprime(nrm[iclust == 0], nrm[iclust == 1])
+    kept_merged_by_timing = (len(xt) == 0 and not calls)
+    return kept_merged_by_timing, dp
+
+
+def test_amp_gate_too_few_spikes_needs_equal_amplitude(monkeypatch):
+    monkeypatch.delenv('KILOSORT_NO_AMP_GATE', raising=False)
+    kept, dp = _run_timing_node(monkeypatch, gain2=1.0)
+    assert dp < 2.0 and kept
+    kept, dp = _run_timing_node(monkeypatch, gain2=2.0)
+    assert dp > 2.0 and not kept
+
+
+def test_amp_gate_leaves_timing_evidence_alone(monkeypatch):
+    monkeypatch.delenv('KILOSORT_NO_AMP_GATE', raising=False)
+    kept, dp = _run_timing_node(monkeypatch, gain2=2.0, sparse=False)
+    assert dp > 2.0 and kept
+
+
+def test_no_amp_gate_switch_restores_old_timing_rule(monkeypatch):
+    monkeypatch.setenv('KILOSORT_NO_AMP_GATE', '1')
+    kept, dp = _run_timing_node(monkeypatch, gain2=2.0)
+    assert dp > 2.0 and kept
+
+
 def test_clean_tree_parent_edges_matches_scan():
     """Indexed clean_tree must zero the same valid_merge edges as full scan."""
     from kilosort.swarmsplitter import clean_tree, _parent_edge_lists

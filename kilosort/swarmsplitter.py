@@ -68,7 +68,126 @@ def count_elements(kk, iclust, my_clus, xtree):
     n2 = labels_in(iclust, my_clus[xtree[kk, 1]]).sum()
     return n1, n2
 
+# Held-out, size-aware split test (the default; KILOSORT_NO_HELDOUT_SPLIT=1
+# restores the old in-sample test, _check_split_insample).
+#
+# The old test fits the separating direction and scores its bimodality on the
+# same spikes. On ground truth that over-split small pairs from one neuron (a
+# direction fitted to noise separates noise) and missed a ~90-spike neuron
+# beside a ~3000-spike one (the histogram valley is only looked for near the
+# centre of a fixed axis). Now: fit the direction on one half of each class,
+# project the other half, and split only if two Gaussians explain that
+# projection better than one (BIC) with a minor component of at least
+# _SPLIT_MIN_MINOR spikes whose mean is at least _SPLIT_MIN_SEP of the
+# narrower SD away from the other one (a tail component is not a neuron).
+_HELDOUT_MIN_CLASS = 8     # fewer spikes in either class: in-sample fit, as before
+_SPLIT_MIN_MINOR = 15
+_SPLIT_MIN_SEP = 2.0
+
+
+def _ridge_direction(Xs, labels):
+    """Class-balanced ridge direction (the old check_split fit), float64."""
+    pos = labels > 0
+    n = float(labels.size)
+    n_pos = float(pos.sum())
+    n_neg = n - n_pos
+    w = np.where(pos, n_neg / n, n_pos / n)[:, None]
+    Xw = Xs * w
+    CC = Xs.T @ Xw + .01 * np.eye(Xs.shape[1])
+    return np.linalg.solve(CC, labels @ Xw)
+
+
+def _gmm_ll(x, w, mu, sd):
+    p = sum(wi * np.exp(-0.5 * ((x - m) / s) ** 2) / (s * np.sqrt(2 * np.pi))
+            for wi, m, s in zip(w, mu, sd))
+    return np.log(np.maximum(p, 1e-300))
+
+
+def _gmm_split(x, labels, iters=60):
+    """1 vs 2 Gaussians on a 1-D projection, EM started from the labels.
+
+    Returns (dBIC, n_minor, sep): dBIC > 0 favours two components, n_minor is
+    the expected spike count of the smaller one, sep is the distance between
+    the two means in units of the narrower SD.
+    """
+    x = np.asarray(x, float)
+    n = x.size
+    pos = labels > 0
+    ll1 = _gmm_ll(x, [1.0], [x.mean()], [max(x.std(), 1e-6)]).sum()
+    w = np.array([pos.mean(), 1 - pos.mean()])
+    mu = np.array([x[pos].mean(), x[~pos].mean()])
+    sd = np.array([max(x[pos].std(), 1e-3), max(x[~pos].std(), 1e-3)])
+    for _ in range(iters):
+        r = np.stack([w[k] * np.exp(-0.5 * ((x - mu[k]) / sd[k]) ** 2) / sd[k]
+                      for k in range(2)]) + 1e-300
+        r /= r.sum(0)
+        nk = r.sum(1)
+        w = nk / n
+        mu = (r @ x) / nk
+        sd = np.sqrt(np.maximum((r * (x - mu[:, None]) ** 2).sum(1) / nk, 1e-6))
+    ll2 = _gmm_ll(x, w, mu, sd).sum()
+    sep = abs(mu[0] - mu[1]) / max(min(sd), 1e-6)
+    return 2 * (ll2 - ll1) - 3 * np.log(n), float(min(w) * n), float(sep)
+
+
+def _size_aware_split(xproj, labels):
+    """Do two components of at least _SPLIT_MIN_MINOR spikes explain xproj?"""
+    dbic, n_minor, sep = _gmm_split(xproj, labels)
+    return bool(dbic > 0 and n_minor >= _SPLIT_MIN_MINOR
+                and sep >= _SPLIT_MIN_SEP)
+
+
 def check_split(Xd, kk, xtree, iclust, my_clus, member_tables=None):
+    """Split score for tree node kk: >= .6 means split (see split()).
+
+    Default: held-out projection + size-aware test, score 1.0 (split) or 0.0.
+    Nodes with fewer than 2 * _SPLIT_MIN_MINOR spikes keep the histogram
+    bimod_score of the projection.
+    """
+    if os.environ.get('KILOSORT_NO_HELDOUT_SPLIT'):
+        return _check_split_insample(Xd, kk, xtree, iclust, my_clus,
+                                     member_tables=member_tables)
+    if member_tables is not None:
+        ixy = member_tables[int(xtree[kk, 2])][iclust]
+    else:
+        ixy = labels_in(iclust, my_clus[xtree[kk, 2]])
+    if not np.any(ixy):
+        return np.zeros(0, dtype=np.float64), 0.0
+
+    iclu = iclust[ixy]
+    if member_tables is not None:
+        side = member_tables[int(xtree[kk, 0])][iclu]
+    else:
+        side = labels_in(iclu, my_clus[xtree[kk, 0]])
+    labels = (2 * side - 1).astype(np.float64)
+
+    Xs = np.array(Xd[ixy], dtype=np.float64)
+    Xs[:, -1] = 1
+    pos = labels > 0
+    neg = labels < 0
+    if not np.any(pos) or not np.any(neg):
+        return np.zeros(Xs.shape[0], dtype=np.float64), 0.0
+
+    if min(pos.sum(), neg.sum()) < _HELDOUT_MIN_CLASS:
+        xproj = Xs @ _ridge_direction(Xs, labels)
+    else:
+        # Two folds, stratified and deterministic: alternate members of each
+        # class. Each fold is projected on the direction fitted to the other.
+        fold = np.zeros(labels.size, dtype=bool)
+        for m in (pos, neg):
+            fold[np.flatnonzero(m)[1::2]] = True
+        xproj = np.empty(labels.size)
+        for f in (fold, ~fold):
+            xproj[f] = Xs[f] @ _ridge_direction(Xs[~f], labels[~f])
+
+    # Always scored, so KS4_SPLIT_STATS keeps its imin/edge/outside columns.
+    score = bimod_score(xproj)
+    if xproj.size >= 2 * _SPLIT_MIN_MINOR:
+        score = 1.0 if _size_aware_split(xproj, labels) else 0.0
+    return xproj, score
+
+
+def _check_split_insample(Xd, kk, xtree, iclust, my_clus, member_tables=None):
     if member_tables is not None:
         ixy = member_tables[int(xtree[kk, 2])][iclust]
     else:
@@ -449,6 +568,23 @@ def refractoriness(st1, st2, assume_sorted=False,
         #    print('good cluster becomes bad')
     return criterion
 
+
+# Amplitude gate on the timing keep-merged (the default; KILOSORT_NO_AMP_GATE=1
+# restores the old rule). refractoriness() keeps a node merged when R12 is low
+# and either the CCG dip is significant (Q12 < .05) or there are too few spikes
+# to test it (Q00 < .25). On ground truth the second clause joined a small
+# distinct neuron into its neighbour. In split() it now keeps the node merged
+# only if the two halves also have the same amplitude: d' of their
+# feature-vector norms below _AMP_GATE_DPRIME. The Q12 < .05 clause is
+# unchanged.
+_AMP_GATE_DPRIME = 2.0
+
+
+def _amp_dprime(a, b):
+    """d' between the feature-vector norms of the two halves of a node."""
+    return abs(a.mean() - b.mean()) / np.sqrt((a.var() + b.var()) / 2 + 1e-12)
+
+
 def split(Xd, xtree, tstat, iclust, my_clus, verbose = False, meta = None,
           meta_sorted=True, split_ccg_threshold=SPLIT_CCG_THRESHOLD,
           refrac_veto=REFRAC_VETO, refrac_veto_ratio=REFRAC_VETO_RATIO,
@@ -478,6 +614,10 @@ def split(Xd, xtree, tstat, iclust, my_clus, verbose = False, meta = None,
     if stats is not None and meta is not None:
         _write_leaf_stats(np.asarray(meta), iclust)
 
+    # Check-only switch, read at call time.
+    amp_gate = not os.environ.get('KILOSORT_NO_AMP_GATE')
+    nrm = None   # per-spike feature norms, computed once if the gate needs them
+
     for kk in range(nc-2,-1,-1):
         if not valid_merge[kk]:
             continue
@@ -503,6 +643,14 @@ def split(Xd, xtree, tstat, iclust, my_clus, verbose = False, meta = None,
                     meta[ix1], meta[ix2], assume_sorted=meta_sorted,
                     split_ccg_threshold=split_ccg_threshold
                 )
+                if (criterion == 1 and amp_gate
+                        and not _LAST_CCG.get('Q12', np.nan) < .05):
+                    # Kept merged only because there are too few spikes to
+                    # test the timing (Q00 < .25): require equal amplitude.
+                    if nrm is None:
+                        nrm = np.linalg.norm(np.asarray(Xd)[:, :-1], axis=1)
+                    if not _amp_dprime(nrm[ix1], nrm[ix2]) < _AMP_GATE_DPRIME:
+                        criterion = 0
                 if criterion == 1:
                     gate = 'ccg'
 
