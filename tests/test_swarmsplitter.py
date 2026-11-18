@@ -118,17 +118,27 @@ def test_new_clusters_collapses_merged_leaf_membership():
     assert got[0] != got[3]
 
 
-def test_new_clusters_empty_tree_preserves_labels():
-    """Fully-split tree must not collapse multi-cluster labels to zero."""
+def test_new_clusters_empty_tree_is_one_cluster():
+    """split() returns an empty tree only when it keeps the root merged, so the
+    whole center is one cluster (stock behaviour)."""
     iclust = np.array([0, 1, 0, 1, 2], dtype=np.int64)
     got = new_clusters(iclust, my_clus=[[0], [1], [2]], xtree=[], tstat=None)
-    np.testing.assert_array_equal(got, iclust)
-    assert got is not iclust  # copy, not alias
-    # Single-cluster still all zeros after preserve (already zeros).
-    single = np.zeros(4, dtype=np.int64)
-    np.testing.assert_array_equal(
-        new_clusters(single, my_clus=[[0]], xtree=[], tstat=None), single
-    )
+    np.testing.assert_array_equal(got, np.zeros_like(iclust))
+    assert got is not iclust
+
+
+def test_split_fully_split_tree_is_not_empty():
+    """Every node split (modularity gate) keeps every node: never an empty tree."""
+    from kilosort.swarmsplitter import split
+    rng = np.random.default_rng(0)
+    iclust = rng.integers(0, 3, 300)
+    Xd = rng.standard_normal((300, 5)).astype(np.float32)
+    xtree = np.array([[0, 1, 3], [3, 2, 4]])
+    my_clus = [[0], [1], [2], [0, 1], [0, 1, 2]]
+    tstat = np.zeros((2, 3))          # modularity < 0.2 -> split at both nodes
+    xt, _ = split(Xd, xtree, tstat, iclust, my_clus, meta=None)
+    assert len(xt) == 2
+    np.testing.assert_array_equal(new_clusters(iclust, my_clus, xt, None), iclust)
 
 
 def test_check_CCG_zero_span_returns_false():

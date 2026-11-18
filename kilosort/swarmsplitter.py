@@ -723,12 +723,13 @@ def split(Xd, xtree, tstat, iclust, my_clus, verbose = False, meta = None,
 
 def new_clusters(iclust, my_clus, xtree, tstat):
 
-    # Empty tree after split() means every hierarchical merge was rejected:
-    # leaves are the original labels. Returning zeros (historical stock) silently
-    # collapses multi-cluster centers into a single cluster — a real correctness
-    # bug on fully-split trees. Preserve labels instead.
+    # Empty tree after split() means the ROOT was kept merged (criterion 1
+    # removes a node and all its descendants; a node that splits stays in the
+    # tree, so a fully-split tree is never empty). The whole center is then one
+    # cluster, as in stock. b53de47 read empty as "every merge rejected" and
+    # returned the leaf labels, which would emit each leaf as its own cluster.
     if len(xtree) == 0:
-        return np.asarray(iclust).copy()
+        return np.zeros_like(np.asarray(iclust))
 
     nc = xtree.max() + 1
 
