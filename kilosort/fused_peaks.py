@@ -54,9 +54,13 @@ except Exception as e:  # pragma: no cover - depends on the install
     _HAVE_TRITON = False
     _TRITON_ERR = repr(e)
 
-# None = undecided (validate on the first eligible batch), False = use stock
-# for the rest of the process, otherwise the winning config.
+# None = undecided (validate on the first eligible batch), False = use stock,
+# otherwise the winning config. Valid only for inputs whose signature equals
+# _CHOICE_SIG: a process global outlives one sort, and the check was run on one
+# device, dtype, shape, stride and (nt, nt0) -- WIN = 2*nt0+1 is a constexpr,
+# so another nt0 is another compiled kernel. Any other input re-validates.
 _CHOICE = None
+_CHOICE_SIG = None
 
 # Ordered by measured speed at production shapes (Nfilt=4048, NT=10122): the
 # short-circuit makes small blocks win, because a block is skipped whole and
@@ -192,14 +196,30 @@ def _stock_mask(As, Amaxs, nt, nt0, Th):
     return torch.logical_and(Am == As, As > Th)
 
 
+def _signature(As, Amaxs, nt, nt0):
+    """Everything a validated choice depends on."""
+    return (As.device, As.dtype, Amaxs.dtype, tuple(As.shape),
+            tuple(Amaxs.shape), tuple(As.stride()), tuple(Amaxs.stride()),
+            int(nt), int(nt0))
+
+
 def try_mask(As, Amaxs, nt, nt0, Th):
     """Return the peak mask, fused if it is provably safe to, else None.
 
     Returning None means the caller must run the stock statements itself.
-    On the first eligible batch of a process this computes the stock mask and
-    every candidate config, and keeps the first config that is exactly equal.
+    On the first eligible batch with a new signature (_signature) this
+    computes the stock mask and every candidate config, and keeps the first
+    config that is exactly equal.
     """
-    global _CHOICE
+    global _CHOICE, _CHOICE_SIG
+
+    sig = _signature(As, Amaxs, nt, nt0)
+    if sig != _CHOICE_SIG:
+        if _CHOICE not in (None, False):
+            logger.info('fused peaks: inputs changed, re-validating against '
+                        'the stock peak selection')
+        _CHOICE = None
+        _CHOICE_SIG = sig
 
     if _CHOICE is False:
         return None
@@ -281,9 +301,10 @@ _NBR_CHOICE = None
 _NBR_SIG = None
 
 
-def _nbr_signature(As, iC2_flat, nC2):
+def _nbr_signature(As, iC2_flat, nC2, nt, nt0):
+    # nt0 sets the constexpr WIN, so another nt0 is another compiled kernel.
     return (As.device, As.dtype, tuple(As.shape), tuple(As.stride()),
-            iC2_flat.dtype, int(nC2), int(iC2_flat.numel()))
+            iC2_flat.dtype, int(nC2), int(iC2_flat.numel()), int(nt), int(nt0))
 
 
 def _nbr_eligible(As, Amaxs, iC2_flat, nC2):
@@ -301,11 +322,11 @@ def _nbr_eligible(As, Amaxs, iC2_flat, nC2):
     return True
 
 
-def nbr_ready(As, iC2_flat, nC2):
+def nbr_ready(As, iC2_flat, nC2, nt, nt0):
     """True once try_mask_nbr is validated for inputs like these. Only then
     may the caller leave Amaxs unfilled."""
     return (_NBR_CHOICE not in (None, False)
-            and _NBR_SIG == _nbr_signature(As, iC2_flat, nC2))
+            and _NBR_SIG == _nbr_signature(As, iC2_flat, nC2, nt, nt0))
 
 
 def _run_nbr(As, P, out, iC2_flat, nC2, nt, nt0, Th, cfg):
@@ -328,7 +349,7 @@ def try_mask_nbr(As, Amaxs, iC2_flat, nC2, nt, nt0, Th):
     """
     global _NBR_CHOICE, _NBR_SIG
 
-    sig = _nbr_signature(As, iC2_flat, nC2)
+    sig = _nbr_signature(As, iC2_flat, nC2, nt, nt0)
     if sig != _NBR_SIG:
         _NBR_CHOICE = None
         _NBR_SIG = sig

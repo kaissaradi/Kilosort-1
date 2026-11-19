@@ -161,7 +161,7 @@ def test_non_square_and_odd_widths():
 def test_gate_rejects_ineligible_inputs():
     """try_mask must return None (caller runs stock) for anything the kernel
     does not handle, and must not leave _CHOICE poisoned for real inputs."""
-    saved = fused_peaks._CHOICE
+    saved = (fused_peaks._CHOICE, fused_peaks._CHOICE_SIG)
     try:
         fused_peaks._CHOICE = None
         cpu = torch.randn(8, 64)
@@ -175,13 +175,13 @@ def test_gate_rejects_ineligible_inputs():
         a = rand(13, (8, 64))
         assert fused_peaks.try_mask(a, a[:, :32].contiguous(), NT_, NT0, 1.0) is None
     finally:
-        fused_peaks._CHOICE = saved
+        fused_peaks._CHOICE, fused_peaks._CHOICE_SIG = saved
 
 
 def test_try_mask_matches_stock_and_persists():
     """The gate's own output, on the batch it validates against AND on a later
     batch it does not -- the failure mode a smoke test would miss."""
-    saved = fused_peaks._CHOICE
+    saved = (fused_peaks._CHOICE, fused_peaks._CHOICE_SIG)
     try:
         fused_peaks._CHOICE = None
         for seed in (20, 21, 22):
@@ -190,13 +190,14 @@ def test_try_mask_matches_stock_and_persists():
             assert got is not None
             assert torch.equal(got, stock(As, Amaxs, NT_, NT0, 0.8)), seed
     finally:
-        fused_peaks._CHOICE = saved
+        fused_peaks._CHOICE, fused_peaks._CHOICE_SIG = saved
 
 
 def test_env_switch_disables():
     """KILOSORT_NO_FUSED_PEAKS=1 must fall back, not silently stay fused."""
     import os
-    saved, prev = fused_peaks._CHOICE, os.environ.get('KILOSORT_NO_FUSED_PEAKS')
+    saved = (fused_peaks._CHOICE, fused_peaks._CHOICE_SIG)
+    prev = os.environ.get('KILOSORT_NO_FUSED_PEAKS')
     try:
         fused_peaks._CHOICE = None
         os.environ['KILOSORT_NO_FUSED_PEAKS'] = '1'
@@ -204,11 +205,65 @@ def test_env_switch_disables():
         assert fused_peaks.try_mask(a, a.clone(), NT_, NT0, 0.5) is None
         assert fused_peaks._CHOICE is False
     finally:
-        fused_peaks._CHOICE = saved
+        fused_peaks._CHOICE, fused_peaks._CHOICE_SIG = saved
         if prev is None:
             os.environ.pop('KILOSORT_NO_FUSED_PEAKS', None)
         else:
             os.environ['KILOSORT_NO_FUSED_PEAKS'] = prev
+
+
+
+@pytest.fixture
+def fresh_choice():
+    saved = (fused_peaks._CHOICE, fused_peaks._CHOICE_SIG)
+    fused_peaks._CHOICE = None
+    fused_peaks._CHOICE_SIG = None
+    yield
+    fused_peaks._CHOICE, fused_peaks._CHOICE_SIG = saved
+
+
+def test_choice_is_keyed_on_inputs(fresh_choice, monkeypatch):
+    """A config validated on one shape / nt0 must not be reused unchecked on
+    another. Regression: _CHOICE was one process-wide value, so the second
+    shape got the first shape's config with no check at all."""
+    As, Amaxs = rand(50).abs(), rand(51).abs()
+    assert fused_peaks.try_mask(As, Amaxs, NT_, NT0, 0.8) is not None
+    first = fused_peaks._CHOICE
+    assert first not in (None, False)
+
+    # Make every config wrong on a different width only. The old cache handed
+    # back this corrupted mask; a keyed cache re-validates, finds no identical
+    # config, and returns the stock mask.
+    real_run = fused_peaks._run
+
+    def bad_on_width(As_, Am_, out, nt, nt0, Th, cfg):
+        real_run(As_, Am_, out, nt, nt0, Th, cfg)
+        if As_.shape[1] == 777:
+            out[0, 0] = ~out[0, 0]
+    monkeypatch.setattr(fused_peaks, '_run', bad_on_width)
+
+    As2, Amaxs2 = rand(52, (NFILT, 777)).abs(), rand(53, (NFILT, 777)).abs()
+    got = fused_peaks.try_mask(As2, Amaxs2, NT_, NT0, 0.8)
+    assert torch.equal(got, stock(As2, Amaxs2, NT_, NT0, 0.8))
+    assert fused_peaks._CHOICE is False
+
+    # another nt0 is another compiled kernel: also re-validated, not reused
+    monkeypatch.setattr(fused_peaks, '_run', real_run)
+    got = fused_peaks.try_mask(As, Amaxs, NT_, NT0 + 1, 0.8)
+    assert torch.equal(got, stock(As, Amaxs, NT_, NT0 + 1, 0.8))
+    assert fused_peaks._CHOICE_SIG[-1] == NT0 + 1
+    assert fused_peaks._CHOICE not in (None, False)
+
+
+def test_ineligible_call_does_not_disable_later_inputs(fresh_choice):
+    """A CPU (ineligible) call must not switch the fused path off for the
+    CUDA inputs that follow it."""
+    cpu = torch.randn(8, 64)
+    assert fused_peaks.try_mask(cpu, cpu.clone(), NT_, NT0, 1.0) is None
+    As, Amaxs = rand(54).abs(), rand(55).abs()
+    got = fused_peaks.try_mask(As, Amaxs, NT_, NT0, 0.8)
+    assert got is not None and fused_peaks._CHOICE not in (None, False)
+    assert torch.equal(got, stock(As, Amaxs, NT_, NT0, 0.8))
 
 
 # ---------------------------------------------------------------------------
@@ -272,23 +327,34 @@ def test_try_mask_nbr_gate_then_skips_amaxs(fresh_nbr):
     """First call validates against the filled Amaxs; after that Amaxs is
     neither needed nor trusted (it is used as scratch)."""
     As, Amaxs, iC2_flat = nbr_problem(45)
-    assert not fused_peaks.nbr_ready(As, iC2_flat, NC2)
+    assert not fused_peaks.nbr_ready(As, iC2_flat, NC2, NT_, NT0)
     got = fused_peaks.try_mask_nbr(As, Amaxs, iC2_flat, NC2, NT_, NT0, 0.8)
     assert got is not None and torch.equal(got, stock(As, Amaxs, NT_, NT0, 0.8))
-    assert fused_peaks.nbr_ready(As, iC2_flat, NC2)
+    assert fused_peaks.nbr_ready(As, iC2_flat, NC2, NT_, NT0)
     As2, Amaxs2, iC2_2 = nbr_problem(46)   # new data and a new neighbour table
-    assert fused_peaks.nbr_ready(As2, iC2_2, NC2)
+    assert fused_peaks.nbr_ready(As2, iC2_2, NC2, NT_, NT0)
     ref2 = stock(As2, Amaxs2, NT_, NT0, 0.8)
     garbage = torch.full_like(As2, float('nan'))
     got2 = fused_peaks.try_mask_nbr(As2, garbage, iC2_2, NC2, NT_, NT0, 0.8)
     assert torch.equal(got2, ref2)
     # a different shape is not covered by the validation
     As3, _, iC2_3 = nbr_problem(47, nt_len=512)
-    assert not fused_peaks.nbr_ready(As3, iC2_3, NC2)
+    assert not fused_peaks.nbr_ready(As3, iC2_3, NC2, NT_, NT0)
 
 
 def test_try_mask_nbr_env_switch(fresh_nbr, monkeypatch):
     monkeypatch.setenv('KILOSORT_NO_FUSED_PEAKS', '1')
     As, Amaxs, iC2_flat = nbr_problem(48)
     assert fused_peaks.try_mask_nbr(As, Amaxs, iC2_flat, NC2, NT_, NT0, 0.8) is None
-    assert not fused_peaks.nbr_ready(As, iC2_flat, NC2)
+    assert not fused_peaks.nbr_ready(As, iC2_flat, NC2, NT_, NT0)
+
+
+def test_nbr_ready_keyed_on_nt0(fresh_nbr):
+    """nbr_ready lets the caller skip the Amaxs fill, so it must be False for
+    an nt0 the neighbour-last kernels were not validated on."""
+    As, Amaxs, iC2_flat = nbr_problem(56)
+    got = fused_peaks.try_mask_nbr(As, Amaxs, iC2_flat, NC2, NT_, NT0, 0.8)
+    assert got is not None
+    assert fused_peaks.nbr_ready(As, iC2_flat, NC2, NT_, NT0)
+    assert not fused_peaks.nbr_ready(As, iC2_flat, NC2, NT_, NT0 + 1)
+    assert not fused_peaks.nbr_ready(As, iC2_flat, NC2, NT_ + 1, NT0)

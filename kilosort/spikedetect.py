@@ -450,19 +450,12 @@ def template_match(X, ops, iC, iC2, weigh, device=torch.device('cuda'),
             scratch['imaxs'] = imaxs
     # iC2 is (nC2, Nfilt); flattening it lets the neighbour max below use
     # index_select, which reaches the same elements on a faster path than
-    # advanced indexing. Cache flat view on scratch when iC2 is stable.
-    if (scratch is not None
-            and scratch.get('iC2_flat') is not None
-            and scratch.get('iC2_id') is id(iC2)):
-        iC2_flat = scratch['iC2_flat']
-        nC2 = scratch['nC2']
-    else:
-        iC2_flat = iC2.reshape(-1)
-        nC2 = iC2.shape[0]
-        if scratch is not None:
-            scratch['iC2_flat'] = iC2_flat
-            scratch['nC2'] = nC2
-            scratch['iC2_id'] = id(iC2)
+    # advanced indexing. Not cached: iC2 is contiguous (nearest_chans), so
+    # reshape is a view and costs a few microseconds per batch. (A cache keyed
+    # on `id(iC2)` compared with `is` never hit, and an id can be reused by a
+    # new tensor once the old one is freed.)
+    iC2_flat = iC2.reshape(-1)
+    nC2 = iC2.shape[0]
 
     # NOTE on the body: do not replace its max/gather pair with a max/min pair.
     # That rewrite is 1.46x faster on that statement but resolves exact
@@ -496,7 +489,7 @@ def template_match(X, ops, iC, iC2, weigh, device=torch.device('cuda'),
     # Amaxs (the neighbour max) is skipped on the fused path once the
     # neighbour-last peak selection below is validated: that path gets the
     # same mask from As alone (fused_peaks.try_mask_nbr).
-    need_amax = not fused_peaks.nbr_ready(As, iC2_flat, nC2)
+    need_amax = not fused_peaks.nbr_ready(As, iC2_flat, nC2, nt, nt0)
     if not fused_detect.try_fill(B, weigh, iC, iC2_flat, nC2, Nfilt,
                                  As, imaxs, Amaxs, stock_fill,
                                  need_amax=need_amax):
