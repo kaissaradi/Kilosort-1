@@ -58,6 +58,7 @@ def _validate_save_to_phy_inputs(st, clu, tF, Wall, ops):
         raise ValueError("spike times must be finite integer sample indices")
     if times.size > 1 and np.any(np.diff(times) < 0):
         raise ValueError("spike times must be sorted in nondecreasing order")
+    _check_times_in_recording(times, 0, ops.get('n_samples'), 'st[:, 0]')
 
     label_limits = (
         ("template", template_labels, n_templates),
@@ -68,6 +69,64 @@ def _validate_save_to_phy_inputs(st, clu, tF, Wall, ops):
             raise ValueError(f"{name} labels must be finite integers")
         if np.any(labels < 0) or np.any(labels >= n_labels):
             raise ValueError(f"{name} labels must be valid indices for its namespace")
+
+
+def _check_times_in_recording(times, imin, n_samples, name):
+    """Raise if a spike time is before the recording start or past its end."""
+    if times.size == 0:
+        return
+    lo, hi = times.min(), times.max()
+    if lo < imin:
+        n = int(np.count_nonzero(times < imin))
+        raise ValueError(
+            f"{name}: {n} spike time(s) before the first sample {imin} "
+            f"(min {lo}); such a spike has no complete waveform"
+        )
+    if n_samples is not None and hi >= imin + n_samples:
+        n = int(np.count_nonzero(times >= imin + n_samples))
+        raise ValueError(
+            f"{name}: {n} spike time(s) at or after the recording end "
+            f"{imin + n_samples} (max {hi})"
+        )
+
+
+def check_spike_outputs(per_spike, n_samples, n_clusters, imin=0,
+                        n_input_spikes=None, kept_spikes=None):
+    """Final invariant on the per-spike arrays save_to_phy is about to write.
+
+    per_spike : dict name -> array, every one indexed by spike (row i of each
+        array is spike i). Must contain 'spike_times' and 'spike_clusters'.
+    Raises ValueError on any violation: unequal row counts, non-integer,
+    unsorted or out-of-recording spike times, cluster ids outside
+    [0, n_clusters), or a kept_spikes mask that does not match.
+    """
+    lengths = {k: len(v) for k, v in per_spike.items()}
+    if len(set(lengths.values())) > 1:
+        raise ValueError(f"per-spike outputs have different row counts: {lengths}")
+    times = np.asarray(per_spike['spike_times'])
+    if not np.issubdtype(times.dtype, np.integer):
+        raise ValueError(f"spike_times must be integer, got {times.dtype}")
+    if times.size > 1 and np.any(np.diff(times) < 0):
+        raise ValueError("spike_times must be sorted in nondecreasing order")
+    _check_times_in_recording(times, imin, n_samples, 'spike_times')
+    clu = np.asarray(per_spike['spike_clusters'])
+    if not np.equal(clu, np.round(clu)).all():
+        raise ValueError("spike_clusters must be integer cluster ids")
+    if clu.size and (clu.min() < 0 or clu.max() >= n_clusters):
+        raise ValueError(
+            f"spike_clusters outside [0, {n_clusters}): "
+            f"min {clu.min()}, max {clu.max()}"
+        )
+    if kept_spikes is not None:
+        kept_spikes = np.asarray(kept_spikes)
+        if kept_spikes.dtype != bool or (n_input_spikes is not None
+                                         and kept_spikes.size != n_input_spikes):
+            raise ValueError("kept_spikes must be a bool mask over the input spikes")
+        if int(kept_spikes.sum()) != times.size:
+            raise ValueError(
+                f"kept_spikes keeps {int(kept_spikes.sum())} spikes but the "
+                f"outputs have {times.size}"
+            )
 
 
 def find_binary(data_dir: Union[str, os.PathLike]) -> Path:
@@ -424,6 +483,13 @@ def save_to_phy(st, clu, tF, Wall, probe, ops, imin, results_dir=None,
     detection_scores = detection_scores[kept_spikes]
     spike_templates = spike_templates[kept_spikes]
     spike_positions = spike_positions[kept_spikes]
+    check_spike_outputs(
+        {'spike_times': spike_times, 'spike_clusters': spike_clusters,
+         'spike_positions': spike_positions, 'amplitudes': amp,
+         'spike_detection_templates': spike_templates,
+         'spike_detection_scores': detection_scores},
+        ops.get('n_samples'), Wall.shape[0], imin=imin,
+        n_input_spikes=st.shape[0], kept_spikes=kept_spikes)
     np.save((results_dir / 'spike_times.npy'), spike_times)
     np.save((results_dir / 'spike_templates.npy'), spike_clusters)
     np.save((results_dir / 'spike_clusters.npy'), spike_clusters)
@@ -464,6 +530,11 @@ def save_to_phy(st, clu, tF, Wall, probe, ops, imin, results_dir=None,
         tF = tF[kept_spikes]
         pc_features, pc_feature_ind = make_pc_features(
             ops, spike_templates, spike_clusters, tF
+            )
+        if len(pc_features) != len(spike_times):
+            raise ValueError(
+                f"pc_features has {len(pc_features)} rows, spike_times "
+                f"{len(spike_times)}"
             )
         np.save(results_dir / 'pc_features.npy', pc_features)
         np.save(results_dir / 'pc_feature_ind.npy', pc_feature_ind)

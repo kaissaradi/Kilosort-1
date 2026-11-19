@@ -374,6 +374,8 @@ def _sort(filename, results_dir, probe, settings, data_dtype, device, do_CAR,
                 progress_bar=progress_bar,
                 clear_cache=clear_cache, verbose=verbose_log,
                 )
+            st, clu, tF = template_matching.drop_spikes_outside_recording(
+                st, clu, tF, bfile.n_samples, 'residual recluster')
 
         ops, similar_templates, is_ref, est_contam_rate, kept_spikes = \
             save_sorting(
@@ -710,6 +712,8 @@ def compute_preprocessing(ops, device, tic0=np.nan, file_object=None):
 
     # Save results
     ops['Nbatches'] = bfile.n_batches
+    # Recording length (imax - imin). save_to_phy refuses spike times outside it.
+    ops['n_samples'] = int(bfile.n_samples)
     ops['preprocessing'] = {}
     ops['preprocessing']['whiten_mat'] = whiten_mat
     ops['preprocessing']['hp_filter'] = hp_filter
@@ -1304,6 +1308,10 @@ def cluster_spikes(st, tF, ops, device, bfile, tic0=np.nan, progress_bar=None,
     Wall, clu, is_ref, st, tF = template_matching.merging_function(
         ops, Wall, clu, st, tF, device=device, check_dt=True, ei=E_fin
         )
+    # The merge moved each absorbed unit's spikes by the template lag; a spike
+    # in the first or last few samples can now be outside the recording.
+    st, clu, tF = template_matching.drop_spikes_outside_recording(
+        st, clu, tF, bfile.n_samples, 'merge')
     clu = clu.astype('int32')
     _trace('stage4_merged', st=st, clu=clu)
 
@@ -1340,6 +1348,8 @@ def cluster_spikes(st, tF, ops, device, bfile, tic0=np.nan, progress_bar=None,
                 'coincidence_import_unmatched', True),
             keep_cleaner=ops['settings'].get(
                 'coincidence_keep_cleaner', False))
+        st, clu, tF = template_matching.drop_spikes_outside_recording(
+            st, clu, tF, bfile.n_samples, 'coincidence merge')
         clu = clu.astype('int32')
         _trace('stage5_coincidence', st=st, clu=clu)
         elapsed2 = time.time() - tic2
@@ -1352,6 +1362,8 @@ def cluster_spikes(st, tF, ops, device, bfile, tic0=np.nan, progress_bar=None,
     from kilosort import collision_templates
     Wall, clu, st, tF = collision_templates.resolve_collision_units(
         ops, Wall, clu, st, tF)
+    st, clu, tF = template_matching.drop_spikes_outside_recording(
+        st, clu, tF, bfile.n_samples, 'collision units')
     _trace('stage6_collision_units', st=st, clu=clu)
 
     log_cuda_details(logger)

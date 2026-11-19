@@ -248,14 +248,19 @@ def extract(ops, bfile, U, device=torch.device('cuda'), progress_bar=None,
             xfeat = Xres[iCC[:, iU[stt[:,1:2]]],stt[:,:1] + tiwave] @ wPCA_T
             xfeat += amps * Ucc[:,stt[:,1]]
 
-            if ibatch == 0:
-                # Can sometimes get negative spike times for first batch since
-                # we're aligning to nt0min, not nt//2, but these should be discarded.
-                neg_spikes = (stt[:,0] - nt - nt//2 + ops['nt0min']) < 0
-                stt = stt[~neg_spikes,:]
-                xfeat = xfeat[:,~neg_spikes,:]
-                amps = amps[~neg_spikes,:]
-                th_amps = th_amps[~neg_spikes,:]
+            t_shift = ibatch * bfile.batch_downsampling * (ops['batch_size'])
+            # Times are aligned to nt0min, not nt//2, and the padded batch
+            # reaches past the recording on both ends, so a spike in the first
+            # batch can land before sample 0 and one near the end (last batch,
+            # or the one before a short last batch) at or after n_samples.
+            # Such a spike has no complete waveform: discard it.
+            t_abs = stt[:,0] - nt - nt//2 + ops['nt0min'] + t_shift
+            outside = (t_abs < 0) | (t_abs >= bfile.n_samples)
+            if bool(outside.any()):
+                stt = stt[~outside,:]
+                xfeat = xfeat[:,~outside,:]
+                amps = amps[~outside,:]
+                th_amps = th_amps[~outside,:]
                 nsp = len(stt)
                 if nsp == 0:
                     if progress_bar is not None:
@@ -272,7 +277,6 @@ def extract(ops, bfile, U, device=torch.device('cuda'), progress_bar=None,
                 tF2[:k] = tF[:k]
                 tF = tF2
 
-            t_shift = ibatch * bfile.batch_downsampling * (ops['batch_size'])
             # Build all three columns on-device and move them in one transfer.
             col0 = (stt[:,0].double() - nt) + t_shift - nt//2 + ops['nt0min']
             col1 = stt[:,1].double()
@@ -2109,6 +2113,34 @@ def extract_residual_spikes(ops, bfile, Wall, device=torch.device('cuda'),
     tF = tF[:k]
     logger.info(f'Residual detect: {k} spikes at Th={residual_Th}')
     return st, tF
+
+
+def drop_spikes_outside_recording(st, clu, tF, n_samples, stage):
+    """Remove every spike whose time is outside [0, n_samples), from all arrays.
+
+    A merge moves the spikes of the absorbed unit by the template lag
+    (`st[idx, 0] -= dt` in merging_function and coincidence_merge), and
+    collision resolution moves spikes by the pair's shifts. A spike detected
+    in the first or last few samples can land before sample 0 or past the
+    end of the recording. It has no complete waveform there, so it is
+    dropped, in the same rows of st, clu and tF. Row order is kept.
+    """
+    t = np.asarray(st)[:, 0]
+    keep = (t >= 0) & (t < n_samples)
+    n_out = int(keep.size - np.count_nonzero(keep))
+    if n_out == 0:
+        return st, clu, tF
+    logger.info(f'{stage}: dropped {n_out} spikes whose shifted time is '
+                f'outside the recording [0, {int(n_samples)})')
+    idx = np.flatnonzero(keep)
+    st = st[idx]
+    if clu is not None:
+        clu = clu[idx]
+    if isinstance(tF, torch.Tensor):
+        tF = tF[torch.as_tensor(idx, device=tF.device)]
+    elif tF is not None:
+        tF = tF[idx]
+    return st, clu, tF
 
 
 def roll_features(wPCA, tF, Wall, spike_idx, clust_idx, dt):
