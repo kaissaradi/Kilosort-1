@@ -51,6 +51,15 @@ NT=10122), 4.92 billion elements compared, all equal:
     stock tiled dispatch   229.85 ms/batch
     fused single launch     33.33 ms/batch     6.90x
 
+On the RTX A2000 the same kernel ran at 58 ms/batch, plus 50 ms for
+_amax_kernel. Two later changes, both the same outputs:
+
+  * _tm_rows_kernel ('rows' configs) does the same FMA chain per element but
+    loads each B row once instead of once per template size: 58 -> 18.5 ms.
+  * The neighbour max (_amax_kernel, 100 neighbours at production settings) is
+    skipped once fused_peaks.try_mask_nbr is validated; that tail gets the same
+    peak mask from As alone (try_fill(need_amax=False)).
+
 Set KILOSORT_NO_FUSED_DETECT=1 to skip the fused path entirely.
 """
 import logging
@@ -69,12 +78,26 @@ except Exception as _e:            # pragma: no cover - depends on install
     _HAVE_TRITON = False
     _TRITON_ERR = _e
 
-# Config candidates, best-first. Only ones that pass the runtime bit-identity
-# check are eligible; the fastest survivor is used. BLOCK_M=128/warps=4 is the
-# one verified at production shapes on the RTX 4000 Ada. The rest are not
-# padding: the unit tests' small shapes reject it and land on (64, 2), so the
-# ladder is exercised in practice, not only on hypothetical other cards.
-_CONFIGS = ((128, 4), (128, 2), (64, 2), (64, 4), (256, 4), (32, 2))
+# Config candidates, best-first: (kernel, BLOCK_M, warps). Only ones that pass
+# the runtime bit-identity check are eligible; the fastest survivor is used.
+#
+# 'rows' is _tm_rows_kernel, 'tile' the original _tm_fused_kernel. Both do the
+# same FMAs in the same order for every output element; they differ only in how
+# the work is laid out (see _tm_rows_kernel). Measured on 5 real batches of
+# 20260505A/data019 (Nfilt=4048, nC=10, nk=10, ns=5, NT=10122), RTX A2000,
+# every config below bit-identical to ('tile', 128, 4):
+#
+#     ('tile', 128, 4)   58.4 ms/batch     the kernel before this change
+#     ('rows', 128, 1)   18.4-18.9         3.1x
+#     ('rows', 256, 2)   20.0-20.2
+#     ('rows',  64, 1)   21.9-22.4
+#
+# The 'tile' configs stay as fallbacks. BLOCK_M=128/warps=4 is the one
+# verified at production shapes on the RTX 4000 Ada, and the unit tests' small
+# shapes reject it and land on (64, 2), so the ladder is exercised in practice.
+_CONFIGS = (('rows', 128, 1), ('rows', 256, 2), ('rows', 64, 1),
+            ('tile', 128, 4), ('tile', 128, 2), ('tile', 64, 2),
+            ('tile', 64, 4), ('tile', 256, 4), ('tile', 32, 2))
 
 # None = not yet tested this process; False = disabled; else (block_m, warps).
 _CHOICE = None
@@ -161,6 +184,81 @@ if _HAVE_TRITON:
                  (1 + bidx).to(tl.int32) * bsgn, mask=mask_m)
 
     @triton.jit
+    def _tm_rows_kernel(
+            B_ptr, W_ptr, iC_ptr, Aa_ptr, Im_ptr,
+            NT,
+            sB0, sB1, sB2,
+            sW0, sW1, sW2,
+            siC0, siC1,
+            sA0, sA1,
+            NS: tl.constexpr, NS_P: tl.constexpr, NK: tl.constexpr,
+            NC: tl.constexpr, BLOCK_M: tl.constexpr):
+        """Same outputs as _tm_fused_kernel, with each B row loaded once.
+
+        _tm_fused_kernel holds A as one (NS*NK padded to 64, BLOCK_M) tile,
+        so each B row B[iC[j,k], l, :] is loaded NS times (once per template
+        size i) plus the pad rows: 64 loads per column per j where 10 are
+        distinct. Here l is an unrolled outer loop and the tile is
+        (NS_P, BLOCK_M), so each (l, j) loads its B row once.
+
+        Arithmetic: for every (i, l, m) the accumulation is the same as in
+        _tm_fused_kernel -- acc0 over j < half and acc1 over j >= half, each
+        an ascending chain of `acc + w * b` from zero, then acc0 + acc1. Only
+        the loop nesting around that chain changes, and the chain for one
+        element never sees another element.
+
+        Argmax: torch.max(dim=0) over il = i*NK + l returns the first index
+        among the maxima. Per row i, `aabs > rbest` (strict) over ascending l
+        keeps the first l at which that row reaches its maximum. Then over
+        rows: the global maximum is the max of the row maxima, and the first
+        il among the global maxima is the smallest i*NK + rl[i] over the rows
+        whose maximum equals it -- in each such row, rl[i] is the smallest l
+        with that value. max, min and == are exact, so none of this has an
+        order to reproduce. The sign is that of A at the chosen (i, l), as
+        stock's gather + sign takes it.
+        """
+        k = tl.program_id(0)
+        offs_m = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+        mask_m = offs_m < NT
+        offs_i = tl.arange(0, NS_P)
+        i_mask = offs_i < NS
+        w_base = W_ptr + offs_i * sW0 + k * sW2
+        half = (NC + 1) // 2
+        rbest = tl.full((NS_P, BLOCK_M), -1.0, tl.float32)
+        rl = tl.zeros((NS_P, BLOCK_M), tl.int32)
+        rval = tl.zeros((NS_P, BLOCK_M), tl.float32)
+        for l in tl.static_range(NK):
+            acc0 = tl.zeros((NS_P, BLOCK_M), dtype=tl.float32)
+            acc1 = tl.zeros((NS_P, BLOCK_M), dtype=tl.float32)
+            for j in tl.static_range(NC):
+                c = tl.load(iC_ptr + j * siC0 + k * siC1)
+                b = tl.load(B_ptr + c * sB0 + l * sB1 + offs_m * sB2,
+                            mask=mask_m, other=0.0)
+                w = tl.load(w_base + j * sW1, mask=i_mask, other=0.0)
+                if j < half:
+                    acc0 = acc0 + w[:, None] * b[None, :]
+                else:
+                    acc1 = acc1 + w[:, None] * b[None, :]
+            acc = acc0 + acc1
+            aabs = tl.abs(acc)
+            take = aabs > rbest
+            rbest = tl.where(take, aabs, rbest)
+            rl = tl.where(take, l, rl)
+            rval = tl.where(take, acc, rval)
+        # Pad rows (i >= NS) can never win.
+        rbest = tl.where(i_mask[:, None], rbest, -1.0)
+        best = tl.max(rbest, axis=0)
+        il = offs_i[:, None] * NK + rl
+        cand = (rbest == best[None, :]) & i_mask[:, None]
+        bidx = tl.min(tl.where(cand, il, NS_P * NK), axis=0)
+        v = tl.sum(tl.where(cand & (il == bidx[None, :]), rval, 0.0), axis=0)
+        bsgn = tl.where(v > 0, 1, tl.where(v < 0, -1, 0)).to(tl.int32)
+
+        tl.store(Aa_ptr + k * sA0 + offs_m * sA1, best, mask=mask_m)
+        tl.store(Im_ptr + k * sA0 + offs_m * sA1,
+                 (1 + bidx).to(tl.int32) * bsgn, mask=mask_m)
+
+    @triton.jit
     def _amax_kernel(Aa_ptr, iC2_ptr, Am_ptr, NT, Nfilt, sA0, sA1,
                      NC2: tl.constexpr, BLOCK_M: tl.constexpr):
         """Am[k,m] = max_p Aa[iC2[p,k], m].
@@ -187,27 +285,40 @@ def _next_pow2(n):
     return p
 
 
-def _run(B, weigh, iC, iC2_flat, nC2, Nfilt, As, imaxs, Amaxs, cfg):
-    """Fill As / imaxs / Amaxs in place from the full-width B. One launch each
-    -- the fused body needs no column tiling, since output column m reads only
-    B[:, :, m]."""
-    block_m, num_warps = cfg
+def _run(B, weigh, iC, iC2_flat, nC2, Nfilt, As, imaxs, Amaxs, cfg,
+         need_amax=True):
+    """Fill As / imaxs (and Amaxs if need_amax) in place from the full-width B.
+    One launch each -- the fused body needs no column tiling, since output
+    column m reads only B[:, :, m].
+
+    need_amax=False leaves Amaxs untouched. The caller passes it only when the
+    peak selection does not read Amaxs (fused_peaks.try_mask_nbr, validated).
+    """
+    kind, block_m, num_warps = cfg
     NT = B.shape[-1]
     ns, nC, _ = weigh.shape
     nk = B.shape[1]
     nil = ns * nk
     grid = (Nfilt, triton.cdiv(NT, block_m))
-    _tm_fused_kernel[grid](
-        B, weigh, iC, As, imaxs, NT,
-        B.stride(0), B.stride(1), B.stride(2),
-        weigh.stride(0), weigh.stride(1), weigh.stride(2),
-        iC.stride(0), iC.stride(1),
-        As.stride(0), As.stride(1),
-        NK=nk, NC=nC, NIL=nil, NIL_P=_next_pow2(nil), BLOCK_M=block_m,
-        num_warps=num_warps, num_stages=1)
-    _amax_kernel[grid](
-        As, iC2_flat, Amaxs, NT, Nfilt, As.stride(0), As.stride(1),
-        NC2=nC2, BLOCK_M=block_m, num_warps=num_warps, num_stages=1)
+    args = (B, weigh, iC, As, imaxs, NT,
+            B.stride(0), B.stride(1), B.stride(2),
+            weigh.stride(0), weigh.stride(1), weigh.stride(2),
+            iC.stride(0), iC.stride(1),
+            As.stride(0), As.stride(1))
+    if kind == 'rows':
+        _tm_rows_kernel[grid](
+            *args, NS=ns, NS_P=_next_pow2(ns), NK=nk, NC=nC, BLOCK_M=block_m,
+            num_warps=num_warps, num_stages=1)
+    else:
+        _tm_fused_kernel[grid](
+            *args, NK=nk, NC=nC, NIL=nil, NIL_P=_next_pow2(nil),
+            BLOCK_M=block_m, num_warps=num_warps, num_stages=1)
+    if need_amax:
+        amax_bm = 128 if kind == 'rows' else block_m
+        amax_w = 4 if kind == 'rows' else num_warps
+        _amax_kernel[(Nfilt, triton.cdiv(NT, amax_bm))](
+            As, iC2_flat, Amaxs, NT, Nfilt, As.stride(0), As.stride(1),
+            NC2=nC2, BLOCK_M=amax_bm, num_warps=amax_w, num_stages=1)
 
 
 def _eligible(B, weigh, iC, As, imaxs, Amaxs):
@@ -240,7 +351,18 @@ def _signature(B, weigh, iC, As, imaxs, Amaxs, nC2, Nfilt):
             tuple(As.shape), int(nC2), int(Nfilt))
 
 
-def try_fill(B, weigh, iC, iC2_flat, nC2, Nfilt, As, imaxs, Amaxs, stock_fill):
+def _configs_for(weigh, B):
+    """The ladder minus 'rows' configs whose unrolled body would be too big
+    to compile quickly (the l and j loops are unrolled: nk * nC copies)."""
+    ns, nC, _ = weigh.shape
+    nk = B.shape[1]
+    if nk * nC <= 256 and ns <= 16:
+        return _CONFIGS
+    return tuple(c for c in _CONFIGS if c[0] != 'rows')
+
+
+def try_fill(B, weigh, iC, iC2_flat, nC2, Nfilt, As, imaxs, Amaxs, stock_fill,
+             need_amax=True):
     """Fill the three peak buffers, fused if it is provably safe to.
 
     Returns True if the buffers are filled and the caller should do nothing
@@ -249,6 +371,9 @@ def try_fill(B, weigh, iC, iC2_flat, nC2, Nfilt, As, imaxs, Amaxs, stock_fill):
     comparing all three element by element; the fastest config that is exactly
     equal is kept for the rest of the sort. It returns True in that case too --
     the stock result is already in place and is the one used for this batch.
+
+    need_amax=False skips the Amaxs fill on the fused path once a config is
+    chosen (the validating call and the stock path always fill it).
     """
     global _CHOICE, _CHOICE_SIG
 
@@ -265,7 +390,8 @@ def try_fill(B, weigh, iC, iC2_flat, nC2, Nfilt, As, imaxs, Amaxs, stock_fill):
     if _CHOICE is False:
         return False
     if _CHOICE is not None:
-        _run(B, weigh, iC, iC2_flat, nC2, Nfilt, As, imaxs, Amaxs, _CHOICE)
+        _run(B, weigh, iC, iC2_flat, nC2, Nfilt, As, imaxs, Amaxs, _CHOICE,
+             need_amax=need_amax)
         return True
 
     if not _eligible(B, weigh, iC, As, imaxs, Amaxs):
@@ -280,7 +406,8 @@ def try_fill(B, weigh, iC, iC2_flat, nC2, Nfilt, As, imaxs, Amaxs, stock_fill):
     fI = torch.empty_like(imaxs)
     fM = torch.empty_like(Amaxs)
     passed = []
-    for cfg in _CONFIGS:
+    ladder = _configs_for(weigh, B)
+    for cfg in ladder:
         try:
             _run(B, weigh, iC, iC2_flat, nC2, Nfilt, fA, fI, fM, cfg)
             ok = (torch.equal(fA, As) and torch.equal(fI, imaxs)
@@ -299,7 +426,7 @@ def try_fill(B, weigh, iC, iC2_flat, nC2, Nfilt, As, imaxs, Amaxs, stock_fill):
         passed.append(((time.perf_counter() - t0) / 3, cfg))
         # First candidate is the one validated in development; if it passes
         # and is fast there is nothing to gain from compiling the rest.
-        if cfg == _CONFIGS[0]:
+        if cfg == ladder[0]:
             break
     del fA, fI, fM
 
@@ -311,7 +438,8 @@ def try_fill(B, weigh, iC, iC2_flat, nC2, Nfilt, As, imaxs, Amaxs, stock_fill):
 
     dt, cfg = min(passed)
     _CHOICE = cfg
-    logger.info(f'fused detection enabled: BLOCK_M={cfg[0]} warps={cfg[1]}, '
+    logger.info(f'fused detection enabled: kernel={cfg[0]} BLOCK_M={cfg[1]} '
+                f'warps={cfg[2]}, '
                 f'bit-identical to the stock loop on batch 0 '
                 f'({As.numel()*3:,} elements), {dt*1e3:.1f} ms/batch')
     return True

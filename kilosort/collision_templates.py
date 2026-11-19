@@ -71,6 +71,37 @@ def _present(tc, tu, shift):
     return float(near.mean())
 
 
+# Threads for find_collision_templates. Each unit's search is independent and
+# runs the same numpy calls on the same arrays; results are collected in unit
+# order. While the pool runs, BLAS is limited to one thread per call, so the
+# pool does not oversubscribe the cores. OpenBLAS splits a product over its
+# output, not over the summed index, so a one-thread call computes each element
+# with the same kernel and summation order -- checked, not assumed: on the 2088
+# templates of the 20260505A/data019 peel, serial (default BLAS threads) and 8
+# threads gave identical found and near-miss lists (68 + 861 entries, every
+# field, floats compared exactly), 36.1 s -> 7.7 s.
+# KILOSORT_COLLISION_THREADS=1 (check-only) runs serially as before.
+def _n_workers():
+    env = os.environ.get('KILOSORT_COLLISION_THREADS')
+    if env:
+        return max(1, int(env))
+    return max(1, min(8, (os.cpu_count() or 1) // 2))
+
+
+def _map_units(fn, items):
+    n = _n_workers()
+    if n <= 1 or len(items) < 2:
+        return [fn(c) for c in items]
+    try:
+        from threadpoolctl import threadpool_limits
+    except ImportError:
+        return [fn(c) for c in items]
+    from concurrent.futures import ThreadPoolExecutor
+    with threadpool_limits(limits=1, user_api='blas'):
+        with ThreadPoolExecutor(n) as ex:
+            return list(ex.map(fn, items))
+
+
 def find_collision_templates(waveforms, positions, trains=None, near_misses=None):
     """Indices of collision templates, with the pair that explains each.
 
@@ -96,18 +127,19 @@ def find_collision_templates(waveforms, positions, trains=None, near_misses=None
     shifts = np.arange(-MAX_SHIFT, MAX_SHIFT + 1)
     nt = wf.shape[1]
     wf_ct = np.ascontiguousarray(wf.transpose(0, 2, 1))   # (unit, channel, time)
-    found = []
-    for c in live:
+    def one(c):
+        # One unit's search. Reads only shared arrays, so units run
+        # independently (see _map_units); results are taken in unit order.
         dist = np.hypot(*(positions[main[live]] - positions[main[c]]).T)
         nb = live[(dist <= NEIGHBOUR_UM) & (live != c)
                   & ((counts[live] * SIZE > counts[c]) | (not use_trains))]
         if nb.size < 2:
-            continue
+            return None
         ch = np.argsort(-ptp[c])[:N_CHANNELS]
         y = wf[c][:, ch].ravel()
         yy = float(y @ y)
         if yy <= 0:
-            continue
+            return None
         y_back = (_shifted(wf[c][:, ch], -shifts)
                   .reshape(shifts.size, nt, ch.size)
                   .transpose(0, 2, 1).reshape(shifts.size, -1))
@@ -142,7 +174,7 @@ def find_collision_templates(waveforms, positions, trains=None, near_misses=None
         i, j = np.unravel_index(int(r2.argmax()), r2.shape)
         best = float(r2[i, j])
         if best < 0.80:
-            continue
+            return None
         a, b = int(nb[owner[i]]), int(nb[owner[j]])
         sa, sb = int(shift_of[i]), int(shift_of[j])
         row = dict(unit=int(c), a=a, b=b, shift_a=sa, shift_b=sb,
@@ -156,9 +188,17 @@ def find_collision_templates(waveforms, positions, trains=None, near_misses=None
                 and _present(trains[c], trains[b], sb) < PRESENT):
             why = 'present'
         else:
-            found.append(row)
+            return 'found', row
+        return why, row
+
+    found = []
+    for res in _map_units(one, live):
+        if res is None:
             continue
-        if near_misses is not None:
+        why, row = res
+        if why == 'found':
+            found.append(row)
+        elif near_misses is not None:
             near_misses.append(dict(row, failed=why))
     return found
 

@@ -209,3 +209,86 @@ def test_env_switch_disables():
             os.environ.pop('KILOSORT_NO_FUSED_PEAKS', None)
         else:
             os.environ['KILOSORT_NO_FUSED_PEAKS'] = prev
+
+
+# ---------------------------------------------------------------------------
+# Neighbour-last tail (try_mask_nbr): the mask from As alone, the neighbour max
+# taken after the time pool and only in blocks with a candidate.
+# ---------------------------------------------------------------------------
+
+NC2 = 12
+
+
+def nbr_problem(seed, nfilt=NFILT, nt_len=NT, quantize=False):
+    """As >= 0 like the real |projection| max; iC2 lists each template first
+    (as nearest_chans does: distance 0) then NC2-1 others."""
+    g = torch.Generator(device='cpu').manual_seed(seed)
+    As = torch.randn(nfilt, nt_len, generator=g).abs()
+    if quantize:                       # dense exact ties
+        As = (As * 4).round() / 4
+    As = As.cuda()
+    others = torch.randint(0, nfilt, (NC2 - 1, nfilt), generator=g)
+    iC2 = torch.cat((torch.arange(nfilt)[None], others), 0).cuda()
+    Amaxs = torch.max(As[iC2.reshape(-1)].view(NC2, nfilt, -1), 0)[0]
+    return As, Amaxs, iC2.reshape(-1).contiguous()
+
+
+@pytest.fixture
+def fresh_nbr():
+    saved = (fused_peaks._NBR_CHOICE, fused_peaks._NBR_SIG)
+    fused_peaks._NBR_CHOICE = None
+    fused_peaks._NBR_SIG = None
+    yield
+    fused_peaks._NBR_CHOICE, fused_peaks._NBR_SIG = saved
+
+
+@pytest.mark.parametrize('seed,quantize,th', [(40, False, 0.8), (41, True, 1.0),
+                                              (42, False, 2.5), (43, True, 0.0)])
+def test_nbr_tail_equals_stock_every_config(seed, quantize, th):
+    As, Amaxs, iC2_flat = nbr_problem(seed, quantize=quantize)
+    ref = stock(As, Amaxs, NT_, NT0, th)
+    for cfg in fused_peaks._NBR_CONFIGS:
+        P = torch.empty_like(As)
+        out = torch.empty(As.shape, dtype=torch.bool, device=As.device)
+        fused_peaks._run_nbr(As, P, out, iC2_flat, NC2, NT_, NT0, th, cfg)
+        assert torch.equal(out, ref), f'cfg {cfg}: {(out != ref).sum().item()} differ'
+
+
+def test_nbr_tail_edges_and_odd_width():
+    """Peaks within nt of either end, where the stock code zeroes Amaxs before
+    pooling, and a width that is not a multiple of any block."""
+    As, Amaxs, iC2_flat = nbr_problem(44, nt_len=1000)
+    As[:, NT_:-NT_] *= 0.1             # the big values sit in the edge columns
+    Amaxs = torch.max(As[iC2_flat].view(NC2, NFILT, -1), 0)[0]
+    ref = stock(As, Amaxs, NT_, NT0, 0.5)
+    for cfg in fused_peaks._NBR_CONFIGS:
+        P = torch.empty_like(As)
+        out = torch.empty(As.shape, dtype=torch.bool, device=As.device)
+        fused_peaks._run_nbr(As, P, out, iC2_flat, NC2, NT_, NT0, 0.5, cfg)
+        assert torch.equal(out, ref)
+
+
+def test_try_mask_nbr_gate_then_skips_amaxs(fresh_nbr):
+    """First call validates against the filled Amaxs; after that Amaxs is
+    neither needed nor trusted (it is used as scratch)."""
+    As, Amaxs, iC2_flat = nbr_problem(45)
+    assert not fused_peaks.nbr_ready(As, iC2_flat, NC2)
+    got = fused_peaks.try_mask_nbr(As, Amaxs, iC2_flat, NC2, NT_, NT0, 0.8)
+    assert got is not None and torch.equal(got, stock(As, Amaxs, NT_, NT0, 0.8))
+    assert fused_peaks.nbr_ready(As, iC2_flat, NC2)
+    As2, Amaxs2, iC2_2 = nbr_problem(46)   # new data and a new neighbour table
+    assert fused_peaks.nbr_ready(As2, iC2_2, NC2)
+    ref2 = stock(As2, Amaxs2, NT_, NT0, 0.8)
+    garbage = torch.full_like(As2, float('nan'))
+    got2 = fused_peaks.try_mask_nbr(As2, garbage, iC2_2, NC2, NT_, NT0, 0.8)
+    assert torch.equal(got2, ref2)
+    # a different shape is not covered by the validation
+    As3, _, iC2_3 = nbr_problem(47, nt_len=512)
+    assert not fused_peaks.nbr_ready(As3, iC2_3, NC2)
+
+
+def test_try_mask_nbr_env_switch(fresh_nbr, monkeypatch):
+    monkeypatch.setenv('KILOSORT_NO_FUSED_PEAKS', '1')
+    As, Amaxs, iC2_flat = nbr_problem(48)
+    assert fused_peaks.try_mask_nbr(As, Amaxs, iC2_flat, NC2, NT_, NT0, 0.8) is None
+    assert not fused_peaks.nbr_ready(As, iC2_flat, NC2)

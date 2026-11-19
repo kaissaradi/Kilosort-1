@@ -9,6 +9,7 @@ from torch.nn.functional import conv1d, max_pool2d, max_pool1d
 from tqdm import tqdm
 
 from kilosort import CCG, fused_peel, fused_peel_cond, fused_peel_store
+from kilosort import fused_peel_max, fused_conv
 from kilosort.utils import (
     get_spike_buffer_capacity,
     group_indices_by_label,
@@ -222,20 +223,75 @@ def extract(ops, bfile, U, device=torch.device('cuda'), progress_bar=None,
     # Prefetch: a worker thread reads batch i+1 from disk while batch i runs
     # on the GPU. Yields exactly what padded_batch_to_torch(i, ops) returns.
     batches = bfile.iter_batches(ops)
+
+    # Side-stream projection. The peel loop in run_matching syncs with the
+    # host about twice per peel (~80 peels per batch on 20260505A/data019),
+    # and between syncs the GPU waits for Python to launch the next kernels:
+    # on a slice batch the GPU was busy 40 ms of a 78 ms run_matching. So
+    # the NEXT batch's filtering (in iter_batches), conv1d and einsum -- the
+    # largest kernels of the stage, which depend only on that batch's data --
+    # are launched on a second stream before this batch peels, and run in
+    # those gaps. The peel itself runs on a high-priority stream, so its
+    # short kernels go ahead of the side stream's long gemm instead of
+    # queueing behind it. Every tensor is computed by the same calls on the
+    # same inputs as before; only the stream changes, and the peel waits on
+    # an event for the batch it uses. Measured on 3 batches of data019 with
+    # the full sort's 2088 templates, run cyclically 24 times: 127.5 ms/batch
+    # serial, 124.0 with the side stream, 114.1 with the side stream and the
+    # high-priority peel; every batch's st, amps, th_amps and residual
+    # bit-identical to serial. KILOSORT_NO_SIDE_PROJECTION=1 (check-only)
+    # restores the serial order.
+    n_batches = int(bfile.n_batches)
+    side = None
+    if (device.type == 'cuda' and torch.cuda.is_available()
+            and not os.environ.get('KILOSORT_NO_SIDE_PROJECTION')):
+        side = torch.cuda.Stream(device=device)
+        main = torch.cuda.Stream(device=device, priority=-1)
+        caller_stream = torch.cuda.current_stream(device)
+        # U, ctc and the unit cache were made on the caller's stream.
+        main.wait_stream(caller_stream)
+        side.wait_stream(caller_stream)
+        stream_ctx = torch.cuda.stream(main)
+    else:
+        import contextlib
+        stream_ctx = contextlib.nullcontext()
+
+    def _prepare():
+        if side is None:
+            return next(batches), None, None
+        with torch.cuda.stream(side):
+            Xn = next(batches)
+            Bn = matching_projection(Xn, match_cache, nt)
+        ev = torch.cuda.Event()
+        ev.record(side)
+        return Xn, Bn, ev
+
+    nxt = _prepare() if n_batches > 0 else None
     ibatch = -1
+    stream_ctx.__enter__()
     try:
         for ibatch in prog:
             if ibatch % 100 == 0:
                 log_performance(logger, 'debug', f'Batch {ibatch}')
 
-            X = next(batches)
+            X, Bpre, ev = nxt
+            nxt = None
+            if ev is not None:
+                main.wait_event(ev)
+                # Allocated on the side stream, used and freed on this one.
+                X.record_stream(main)
+                Bpre.record_stream(main)
+            if ibatch + 1 < n_batches:
+                nxt = _prepare()
             # run_matching peels IN PLACE on X, so a pre-peel copy has to be
             # taken before the call, not after. Only when dumping.
             X_pre = X.clone() if (dump is not None
                                   and int(ibatch) in dump[1]) else None
             stt, amps, th_amps, Xres = run_matching(
-                ops, X, U, ctc, device=device, unit_cache=match_cache
+                ops, X, U, ctc, device=device, unit_cache=match_cache,
+                B=Bpre
             )
+            Bpre = None
             if X_pre is not None:
                 _write_residual_dump(dump[0], ibatch, X_pre, Xres, stt, U, ops)
                 X_pre = None
@@ -294,6 +350,12 @@ def extract(ops, bfile, U, device=torch.device('cuda'), progress_bar=None,
         logger.debug(f'X shape: {X.shape}')
         logger.debug(f'stt shape: {stt.shape}')
         raise
+    finally:
+        stream_ctx.__exit__(None, None, None)
+        if side is not None:
+            # Anything the caller does next on its own stream comes after.
+            caller_stream.wait_stream(main)
+            caller_stream.wait_stream(side)
 
     if ibatch >= 0:
         log_performance(logger, 'debug', f'Batch {ibatch}')
@@ -410,7 +472,30 @@ def _matching_unit_cache(ops, U):
     }
 
 
-def run_matching(ops, X, U, ctc, device=torch.device('cuda'), unit_cache=None):
+def matching_projection(X, unit_cache, nt):
+    """The peel's starting score B (n_units, NT) for one batch X.
+
+    Exactly the two statements run_matching used to start with; factored out
+    so extract can compute the next batch's B on a side stream while this
+    batch peels (see extract).
+    """
+    if 'Es' in unit_cache:
+        # ei_peel: full-resolution waveforms, B[i, t] = <X[:, t - nt//2 : t + nt//2 + 1], E_i> / |E_i|
+        with torch.backends.cudnn.flags(enabled=True, allow_tf32=False):
+            return conv1d(X.unsqueeze(0), unit_cache['Es'], padding=nt//2)[0]
+    W = unit_cache['W']
+    if W.shape[-1] == nt:
+        # Same tensor as the conv1d below, bit for bit (fused_conv.py).
+        B = fused_conv.conv1d_same(X, W)
+    else:
+        B = conv1d(X.unsqueeze(1), W.unsqueeze(1), padding=nt//2)
+    return torch.einsum('ijk, kjl -> il', unit_cache.get('Us'), B)
+
+
+def run_matching(ops, X, U, ctc, device=torch.device('cuda'), unit_cache=None,
+                 B=None):
+    # B: optional matching_projection(X, unit_cache, nt) computed by the
+    # caller (same tensor run_matching would compute itself).
     # `ctc` must come from prepare_matching, which pre-scales it by
     # s_i = nm_i**-0.5. The 1/sqrt(nm) normalisation is folded into the
     # templates (U -> U*s) so the projection B comes out already scaled:
@@ -447,13 +532,8 @@ def run_matching(ops, X, U, ctc, device=torch.device('cuda'), unit_cache=None):
     lam = float(ops.get('lam', 0))
     use_lam = lam > 0
 
-    if 'Es' in unit_cache:
-        # ei_peel: full-resolution waveforms, B[i, t] = <X[:, t - nt//2 : t + nt//2 + 1], E_i> / |E_i|
-        with torch.backends.cudnn.flags(enabled=True, allow_tf32=False):
-            B = conv1d(X.unsqueeze(0), unit_cache['Es'], padding=nt//2)[0]
-    else:
-        B = conv1d(X.unsqueeze(1), W.unsqueeze(1), padding=nt//2)
-        B = torch.einsum('ijk, kjl -> il', Us, B)
+    if B is None:
+        B = matching_projection(X, unit_cache, nt)
 
     if use_lam:
         mu = 1.0 / s
@@ -480,6 +560,9 @@ def run_matching(ops, X, U, ctc, device=torch.device('cuda'), unit_cache=None):
     # wants [unit, row, t]. A permuted VIEW, not a copy -- the strides are
     # passed to the kernel.
     ctc_p = ctc.permute(1, 0, 2)
+    # Column max kept per group of rows and refreshed only where the subtract
+    # can change B (fused_peel_max.py); None -> torch.max(B, 0) every peel.
+    colmax = None if use_lam else fused_peel_max.start(B, ctc_p)
     for t in range(max_peels):
         if use_lam:
             b = torch.clamp(B, min=0) + lam * mu_col
@@ -494,7 +577,10 @@ def run_matching(ops, X, U, ctc, device=torch.device('cuda'), unit_cache=None):
             cnd = (cmax > Th2) & (torch.abs(cmax - Cf_det) < 1e-9)
         else:
             # Reduce first, then apply relu/square on the (NT,) result.
-            Cfmax, imax = torch.max(B, 0)
+            if colmax is not None:
+                Cfmax, imax = colmax.get(B)
+            else:
+                Cfmax, imax = torch.max(B, 0)
             # relu -> square -> zero the two nt-wide edges -> max_pool1d -> two
             # comparisons -> and, in one kernel.
             cmax, cnd = fused_peel_cond.peak_condition(Cfmax, nt, Th2)
@@ -538,8 +624,10 @@ def run_matching(ops, X, U, ctc, device=torch.device('cuda'), unit_cache=None):
         # the sort. It falls back to exactly the stock statements otherwise --
         # see fused_peel.py for why the disjointness check is not optional.
         n = 2
-        fused_peel.peel_subtract(Xres, B, iX, iY, amp, U_time, ctc, ctc_p,
-                                 tiwave, trange, nt, n)
+        only_live = fused_peel.peel_subtract(Xres, B, iX, iY, amp, U_time,
+                                             ctc, ctc_p, tiwave, trange, nt, n)
+        if colmax is not None:
+            colmax.update(B, iX, iY, only_live, nt)
 
     if (k > 0 and not use_lam
             and not os.environ.get('KILOSORT_NO_PAIR_REFIT')):

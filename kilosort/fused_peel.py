@@ -266,7 +266,10 @@ def _get_tile_lut(src, block_r=None):
     """Cached _build_tile_lut, keyed on the batch-invariant base tensor."""
     block_r = BLOCK_R if block_r is None else block_r
     base = src._base if src._base is not None else src
-    key = id(base)
+    # One entry per (base, tile height): fused_peel_max asks for the same base
+    # at a coarser height every peel, and a single slot per base would make
+    # the two callers rebuild each other's table on every call.
+    key = (id(base), int(block_r))
     ent = _LUT_CACHE.get(key)
     # storage_offset and block_r belong in this signature, not shape and
     # stride alone. Two views of one base can share a shape and a stride and
@@ -398,6 +401,12 @@ def peel_subtract(Xres, B, iX, iY, amp, U_time, ctc, ctc_p, tiwave, trange,
     Replaces the stock `for j in range(n): ...` block one-for-one. Falls back
     to the stock statements for any phase whose windows are not disjoint, and
     for the whole run if the first phase does not come out bit-identical.
+
+    Returns True when every window was disjoint and every amp > 0. Then the
+    only rows of B that can change are the live rows of each spike's unit
+    (src rows that are not bitwise all +0.0: B - amp * (+0.0) == B exactly,
+    -0.0 included, when amp > 0), within that spike's 2nt+1 columns.
+    fused_peel_max relies on this; False means "assume anything changed".
     """
     global _CHOICE, _LUT_CHOICE
 
@@ -408,7 +417,7 @@ def peel_subtract(Xres, B, iX, iY, amp, U_time, ctc, ctc_p, tiwave, trange,
                 logger.info(f'fused peel unavailable (no triton: {_TRITON_ERR})')
         for j in range(n):
             _stock_phase(Xres, B, iX, iY, amp, U_time, ctc, tiwave, trange, j, n)
-        return
+        return False
 
     # One D2H copy for both guards. `amp > 0` is strict on purpose: the tile
     # skip is unsafe for a = -0.0, and `>= 0` would admit it.
@@ -424,7 +433,7 @@ def peel_subtract(Xres, B, iX, iY, amp, U_time, ctc, ctc_p, tiwave, trange,
             for j in range(n):
                 _stock_phase(Xres, B, iX, iY, amp, U_time, ctc, tiwave,
                              trange, j, n)
-            return
+            return False
         Xs, Bs = Xres.clone(), B.clone()
         for j in range(n):
             _stock_phase(Xs, Bs, iX, iY, amp, U_time, ctc, tiwave, trange, j, n)
@@ -446,7 +455,7 @@ def peel_subtract(Xres, B, iX, iY, amp, U_time, ctc, ctc_p, tiwave, trange,
             logger.info('fused peel disabled: not bit-identical on this '
                         'device; using the stock subtract')
         del Xs, Bs
-        return
+        return False
 
     if _LUT_CHOICE is None and os.environ.get('KILOSORT_NO_PEEL_LUT'):
         _LUT_CHOICE = False
@@ -479,7 +488,7 @@ def peel_subtract(Xres, B, iX, iY, amp, U_time, ctc, ctc_p, tiwave, trange,
                 _lut_phase(Xres, B, iX, iY, amp, U_time, ctc_p, nt, j, n)
             else:
                 _fused_phase(Xres, B, iX, iY, amp, U_time, ctc_p, nt, j, n)
-        return
+        return bool(disjoint and amp_pos)
 
     for j in range(n):
         if not disjoint:
@@ -489,3 +498,4 @@ def peel_subtract(Xres, B, iX, iY, amp, U_time, ctc, ctc_p, tiwave, trange,
             _lut_phase(Xres, B, iX, iY, amp, U_time, ctc_p, nt, j, n)
         else:
             _fused_phase(Xres, B, iX, iY, amp, U_time, ctc_p, nt, j, n)
+    return bool(disjoint and amp_pos)

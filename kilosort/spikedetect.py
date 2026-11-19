@@ -12,7 +12,7 @@ from sklearn.cluster import KMeans
 from sklearn.decomposition import TruncatedSVD
 from tqdm import tqdm
 
-from kilosort import fused_detect, fused_peaks
+from kilosort import fused_detect, fused_peaks, fused_conv
 from kilosort.utils import (
     get_clip_buffer_capacity,
     get_spike_buffer_capacity,
@@ -418,7 +418,11 @@ def template_match(X, ops, iC, iC2, weigh, device=torch.device('cuda'),
         W = ops['wTEMP'].unsqueeze(1)
         if scratch is not None:
             scratch['W'] = W
-    B = conv1d(X.unsqueeze(1), W, padding=nt//2)
+    if ops['wTEMP'].shape[-1] == nt:
+        # Same tensor as the conv1d below, bit for bit (fused_conv.py).
+        B = fused_conv.conv1d_same(X, W[:, 0])
+    else:
+        B = conv1d(X.unsqueeze(1), W, padding=nt//2)
     # Reuse (Nfilt, NT) peak buffers across batches when sizes match — saves
     # ~3×Nfilt×NT alloc on every batch of universal detect (dominant stage).
     # imaxs is signed template index encoding; int32 covers n_templates and
@@ -488,10 +492,23 @@ def template_match(X, ops, iC, iC2, weigh, device=torch.device('cuda'),
     # element-by-element on the first batch of every sort and returns False
     # for the rest of the run if it does not match exactly -- see
     # fused_detect.py for why that check is not optional.
+    #
+    # Amaxs (the neighbour max) is skipped on the fused path once the
+    # neighbour-last peak selection below is validated: that path gets the
+    # same mask from As alone (fused_peaks.try_mask_nbr).
+    need_amax = not fused_peaks.nbr_ready(As, iC2_flat, nC2)
     if not fused_detect.try_fill(B, weigh, iC, iC2_flat, nC2, Nfilt,
-                                 As, imaxs, Amaxs, stock_fill):
+                                 As, imaxs, Amaxs, stock_fill,
+                                 need_amax=need_amax):
         stock_fill()
 
+    # Peak selection, neighbour max taken last (see fused_peaks.py): pool As
+    # in time, then take the max over the nC2 neighbours only in blocks that
+    # hold a candidate. Max is exact and order-free, so this is the same
+    # mask; try_mask_nbr checks the whole mask against the stock statements on
+    # the first batch and returns None if it does not match exactly.
+    mask = fused_peaks.try_mask_nbr(As, Amaxs, iC2_flat, nC2, nt, nt0,
+                                    ops['Th_universal'])
     # Fused peak selection: one kernel for the edge zeroing, the sliding max,
     # both comparisons and the and. Same selection, ~1/3 the traffic and a
     # short-circuit that skips the window max for blocks with no candidate --
@@ -500,7 +517,8 @@ def template_match(X, ops, iC, iC2, weigh, device=torch.device('cuda'),
     # is no accumulation order to reproduce. try_mask still checks the whole
     # result against the stock statements on the first batch of every sort and
     # returns None for the rest of the run if it does not match exactly.
-    mask = fused_peaks.try_mask(As, Amaxs, nt, nt0, ops['Th_universal'])
+    if mask is None:
+        mask = fused_peaks.try_mask(As, Amaxs, nt, nt0, ops['Th_universal'])
     if mask is None:
         Amaxs[:,:nt] = 0
         Amaxs[:,-nt:] = 0

@@ -206,3 +206,47 @@ def test_a_cached_choice_does_not_send_a_cpu_tensor_to_the_kernel():
 def test_next_pow2():
     assert [fused_detect._next_pow2(n) for n in (1, 2, 3, 50, 64, 65)] == \
         [1, 2, 4, 64, 64, 128]
+
+
+def test_rows_configs_match_the_tile_kernel():
+    """The 'rows' kernel does the same FMAs in the same order as the 'tile'
+    kernel; where a tile config is bit-identical to stock, every rows config
+    must agree with it exactly."""
+    B, weigh, iC, iC2_flat = make_problem(4)
+    rA, rI, rM = buffers()
+    stock(B, weigh, iC, iC2_flat, rA, rI, rM)
+    tiles = []
+    for cfg in fused_detect._CONFIGS:
+        if cfg[0] != 'tile':
+            continue
+        A, I, M = buffers()
+        fused_detect._run(B, weigh, iC, iC2_flat, NC2, NFILT, A, I, M, cfg)
+        if torch.equal(A, rA) and torch.equal(I, rI):
+            tiles.append((A, I))
+    if not tiles:
+        pytest.skip('no tile config is bit-identical at these shapes')
+    for cfg in fused_detect._CONFIGS:
+        if cfg[0] != 'rows':
+            continue
+        A, I, M = buffers()
+        fused_detect._run(B, weigh, iC, iC2_flat, NC2, NFILT, A, I, M, cfg)
+        assert torch.equal(A, rA), cfg
+        assert torch.equal(I, rI), cfg
+
+
+def test_need_amax_false_leaves_amaxs_alone():
+    B, weigh, iC, iC2_flat = make_problem(5)
+    As, imaxs, Amaxs = buffers()
+    fused_detect.try_fill(
+        B, weigh, iC, iC2_flat, NC2, NFILT, As, imaxs, Amaxs,
+        lambda: stock(B, weigh, iC, iC2_flat, As, imaxs, Amaxs))
+    if not fused_detect._CHOICE:
+        pytest.skip('no bit-identical config on this device; stock is used')
+    Amaxs.fill_(-7.0)
+    fused_detect.try_fill(B, weigh, iC, iC2_flat, NC2, NFILT, As, imaxs, Amaxs,
+                          lambda: pytest.fail('no stock_fill after the gate'),
+                          need_amax=False)
+    assert bool((Amaxs == -7.0).all())
+    rA, rI, rM = buffers()
+    stock(B, weigh, iC, iC2_flat, rA, rI, rM)
+    assert torch.equal(As, rA) and torch.equal(imaxs, rI)

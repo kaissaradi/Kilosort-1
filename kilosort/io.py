@@ -968,13 +968,19 @@ class BinaryRWFile:
         self.batch_downsampling = downsampling
         self.n_batches = np.int64(self.n_batches_raw / self.batch_downsampling)
 
-    def _read_padded_raw(self, ibatch):
+    def _read_padded_raw(self, ibatch, pin=False):
         """Disk/numpy half of `padded_batch_to_torch`.
 
-        Contains no torch or CUDA calls, so it is safe to run in a background
-        thread (see `iter_batches`). Returns the contiguous (n_chan, nsamp)
-        array along with the scaled batch index and batch edges, to be passed
-        to `_padded_to_torch`.
+        Contains no CUDA kernels, so it is safe to run in a background
+        thread (see `iter_batches`). Returns the (n_chan, nsamp) array along
+        with the scaled batch index and batch edges, to be passed to
+        `_padded_to_torch`.
+
+        pin=True (iter_batches on a CUDA device) returns the batch as a
+        contiguous (n_chan, nsamp) tensor in pinned host memory instead of a
+        transposed numpy view. Same values, same dtype: it moves the transpose
+        and the page-locking out of the main thread, and lets the device copy
+        run asynchronously (see `_to_device`).
         """
         ibatch *= self.batch_downsampling
         bstart, bend = self._get_batch_edges(ibatch)
@@ -998,8 +1004,26 @@ class BinaryRWFile:
         # during the device transfer, exactly as before.
         data = np.ascontiguousarray(data)
         data = data.T
+        if pin:
+            src = torch.from_numpy(data)
+            # The worker thread's current device is cuda:0 by default; pin in
+            # the sort device's context.
+            with torch.cuda.device(torch.device(self.device)):
+                pinned = torch.empty(src.shape, dtype=src.dtype,
+                                     pin_memory=True)
+            pinned.copy_(src)
+            data = pinned
 
         return data, ibatch, bstart, bend
+
+    def _to_device(self, data):
+        """`torch.from_numpy(data).to(self.device)` for a numpy batch; for a
+        pinned tensor from `_read_padded_raw(pin=True)`, the same copy issued
+        asynchronously. The caching host allocator keeps the pinned block
+        alive until that copy has run."""
+        if torch.is_tensor(data):
+            return data.to(self.device, non_blocking=True)
+        return torch.from_numpy(data).to(self.device)
 
     def _padded_to_torch(self, data, ibatch, bstart, bend):
         """Device half of `padded_batch_to_torch`.
@@ -1020,7 +1044,7 @@ class BinaryRWFile:
 
             # fix the data at the edges for the first and last batch
             if ibatch == 0:
-                X[:, self.nt : self.nt+nsamp] = torch.from_numpy(data).to(self.device).float()
+                X[:, self.nt : self.nt+nsamp] = self._to_device(data).float()
                 X[:, :self.nt] = X[:, self.nt : self.nt+1]
                 bstart = self.imin - self.nt
                 if self.n_batches == 1:
@@ -1033,11 +1057,11 @@ class BinaryRWFile:
                         X[:, end:] = X[:, end - 1 : end]
                     bend += self.nt
             elif ibatch == self.n_batches-1:
-                X[:, :nsamp] = torch.from_numpy(data).to(self.device).float()
+                X[:, :nsamp] = self._to_device(data).float()
                 X[:, nsamp:] = X[:, nsamp-1:nsamp]
                 bend += self.nt
             else:
-                X[:] = torch.from_numpy(data).to(self.device).float()
+                X[:] = self._to_device(data).float()
 
         return X, [bstart, bend]
 
@@ -1063,12 +1087,18 @@ class BinaryRWFile:
         n_batches = int(self.n_batches)
         if n_batches <= 0:
             return
+        # On CUDA the worker also lays the batch out in pinned memory, so the
+        # main thread's device copy is asynchronous instead of a blocking
+        # transpose + pageable copy (~5 ms per batch at 519 x 10122 int16).
+        pin = (torch.device(self.device).type == 'cuda'
+               and torch.cuda.is_available())
         with ThreadPoolExecutor(max_workers=1) as executor:
-            future = executor.submit(self._read_padded_raw, 0)
+            future = executor.submit(self._read_padded_raw, 0, pin)
             for ibatch in range(n_batches):
                 raw = future.result()
                 if ibatch + 1 < n_batches:
-                    future = executor.submit(self._read_padded_raw, ibatch + 1)
+                    future = executor.submit(self._read_padded_raw,
+                                             ibatch + 1, pin)
                 yield self._filtered_from_raw(raw, ops, ibatch, skip_preproc)
 
     def padded_batch_to_torch(self, ibatch, return_inds=False):

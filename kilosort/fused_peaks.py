@@ -107,6 +107,52 @@ if _HAVE_TRITON:
             res = (m == a) & hot
             tl.store(out_ptr + base + cols, res.to(tl.int8), mask=valid)
 
+    @triton.jit
+    def _time_pool_kernel(As_ptr, P_ptr, s_row, NT, nt, nt0,
+                          BLOCK_C: tl.constexpr, WIN: tl.constexpr):
+        """P[r, m] = max over the +/-nt0 window of Aaz[r], where Aaz is As
+        with columns < nt and >= NT-nt read as 0 and out-of-range columns as
+        -inf -- the stock edge zeroing and max_pool1d padding, applied per
+        template row instead of per neighbour max (see try_mask_nbr)."""
+        r = tl.program_id(0)
+        cols = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
+        valid = cols < NT
+        base = r.to(tl.int64) * s_row
+        m = tl.full((BLOCK_C,), float('-inf'), tl.float32)
+        for d in tl.static_range(WIN):
+            kc = cols + d - nt0
+            inb = (kc >= 0) & (kc < NT)
+            v = tl.load(As_ptr + base + kc, mask=inb, other=float('-inf'))
+            edge = (kc < nt) | (kc >= NT - nt)
+            v = tl.where(inb & edge, 0.0, v)
+            m = tl.maximum(m, v)
+        tl.store(P_ptr + base + cols, m, mask=valid)
+
+    @triton.jit
+    def _nbr_mask_kernel(As_ptr, P_ptr, iC2_ptr, out_ptr, s_row, NT, Nfilt, Th,
+                         NC2: tl.constexpr, BLOCK_C: tl.constexpr):
+        """mask[k, m] = (As[k,m] > Th) & (As[k,m] == max_p P[iC2[p,k], m]).
+
+        A block with no As > Th stores False without reading P: the mask is
+        False there whatever the max is (same short-circuit as above)."""
+        k = tl.program_id(0)
+        cols = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
+        valid = cols < NT
+        rbase = k.to(tl.int64) * s_row
+        a = tl.load(As_ptr + rbase + cols, mask=valid, other=0.0)
+        hot = (a > Th) & valid
+        if tl.sum(hot.to(tl.int32)) == 0:
+            tl.store(out_ptr + rbase + cols, tl.zeros((BLOCK_C,), tl.int8),
+                     mask=valid)
+        else:
+            acc = tl.full((BLOCK_C,), float('-inf'), tl.float32)
+            for p in range(NC2):
+                c = tl.load(iC2_ptr + p * Nfilt + k).to(tl.int64)
+                acc = tl.maximum(acc, tl.load(P_ptr + c * s_row + cols,
+                                              mask=valid, other=float('-inf')))
+            res = (acc == a) & hot
+            tl.store(out_ptr + rbase + cols, res.to(tl.int8), mask=valid)
+
 
 def _run(As, Amaxs, out, nt, nt0, Th, cfg):
     BLOCK_C, num_warps = cfg
@@ -193,3 +239,130 @@ def try_mask(As, Amaxs, nt, nt0, Th):
                 'using the stock peak selection')
     del out
     return ref
+
+
+# ---------------------------------------------------------------------------
+# Neighbour max taken last: the same mask without the full Amaxs.
+#
+# Stock builds Amaxs[k, m] = max_p As[iC2[p,k], m] at EVERY position (100
+# neighbours at production settings, nearest_templates=100), zeroes its edge
+# columns, pools it over +/-nt0 in time and compares it with As. Building
+# Amaxs is fused_detect._amax_kernel: 50 ms of a 142 ms batch on
+# 20260505A/data019 (Nfilt=4048, NT=10122, RTX A2000), more than the
+# projection itself after the 'rows' kernel.
+#
+# Max over a set is exact and does not depend on order, so the two maxes
+# commute:
+#
+#   pooled[k,m] = max_{|d|<=nt0} Amaxz[k, m+d]
+#               = max_{|d|<=nt0} max_p Aaz[iC2[p,k], m+d]
+#               = max_p max_{|d|<=nt0} Aaz[iC2[p,k], m+d]
+#               = max_p P[iC2[p,k], m]
+#
+# where Aaz is As with the stock edge treatment moved inside the neighbour
+# max: Amaxz = Amaxs with columns < nt and >= NT-nt set to 0 equals
+# max_p Aaz[iC2[p,k], .] when Aaz has those columns 0 (the max of 0s is 0),
+# and max_pool1d's -inf padding is the same in both orders. P is one time-pool
+# pass over As (_time_pool_kernel). The neighbour max is then needed only where
+# the mask can be True, i.e. where As > Th (~2% of positions); every other
+# position is False whatever the max is, so blocks with no As > Th skip it.
+#
+# Measured on the same 5 batches: _amax_kernel + _peak_mask_kernel 54 ms,
+# _time_pool_kernel + _nbr_mask_kernel 21-24 ms, masks identical. As with the
+# kernels above, try_mask_nbr does not trust this: it checks the whole mask
+# against the stock statements on the first batch (where the caller has
+# filled Amaxs) and is used only if equal.
+# ---------------------------------------------------------------------------
+
+# ((pool BLOCK_C, warps), (mask BLOCK_C, warps)), preference order.
+_NBR_CONFIGS = (((1024, 4), (64, 1)), ((512, 4), (64, 2)),
+                ((256, 4), (128, 4)))
+_NBR_CHOICE = None
+_NBR_SIG = None
+
+
+def _nbr_signature(As, iC2_flat, nC2):
+    return (As.device, As.dtype, tuple(As.shape), tuple(As.stride()),
+            iC2_flat.dtype, int(nC2), int(iC2_flat.numel()))
+
+
+def _nbr_eligible(As, Amaxs, iC2_flat, nC2):
+    if not _eligible(As, Amaxs):
+        return False
+    if iC2_flat.device != As.device or iC2_flat.dim() != 1:
+        return False
+    if not iC2_flat.is_contiguous():
+        return False
+    if iC2_flat.dtype not in (torch.int32, torch.int64):
+        return False
+    # The kernel reads entry (p, k) at p*Nfilt + k.
+    if iC2_flat.numel() != int(nC2) * As.shape[0]:
+        return False
+    return True
+
+
+def nbr_ready(As, iC2_flat, nC2):
+    """True once try_mask_nbr is validated for inputs like these. Only then
+    may the caller leave Amaxs unfilled."""
+    return (_NBR_CHOICE not in (None, False)
+            and _NBR_SIG == _nbr_signature(As, iC2_flat, nC2))
+
+
+def _run_nbr(As, P, out, iC2_flat, nC2, nt, nt0, Th, cfg):
+    (pc, pw), (mc, mw) = cfg
+    Nfilt, NT = As.shape
+    _time_pool_kernel[(Nfilt, triton.cdiv(NT, pc))](
+        As, P, As.stride(0), NT, nt, nt0, BLOCK_C=pc, WIN=2 * nt0 + 1,
+        num_warps=pw)
+    _nbr_mask_kernel[(Nfilt, triton.cdiv(NT, mc))](
+        As, P, iC2_flat, out, As.stride(0), NT, Nfilt, float(Th),
+        NC2=int(nC2), BLOCK_C=mc, num_warps=mw)
+
+
+def try_mask_nbr(As, Amaxs, iC2_flat, nC2, nt, nt0, Th):
+    """Peak mask from As alone, or None if the caller must use try_mask.
+
+    Once validated (nbr_ready is True) Amaxs is not read: its storage is used
+    as scratch for P, so its contents are overwritten. On the validating call
+    Amaxs must hold the stock neighbour max; it is left unchanged then.
+    """
+    global _NBR_CHOICE, _NBR_SIG
+
+    sig = _nbr_signature(As, iC2_flat, nC2)
+    if sig != _NBR_SIG:
+        _NBR_CHOICE = None
+        _NBR_SIG = sig
+    if _NBR_CHOICE is False:
+        return None
+    if _NBR_CHOICE is not None:
+        out = torch.empty(As.shape, dtype=torch.bool, device=As.device)
+        _run_nbr(As, Amaxs, out, iC2_flat, nC2, nt, nt0, Th, _NBR_CHOICE)
+        return out
+    if (not _HAVE_TRITON or os.environ.get('KILOSORT_NO_FUSED_PEAKS')
+            or not _nbr_eligible(As, Amaxs, iC2_flat, nC2)):
+        _NBR_CHOICE = False
+        return None
+
+    ref = _stock_mask(As, Amaxs, nt, nt0, Th)
+    P = torch.empty_like(As)
+    out = torch.empty(As.shape, dtype=torch.bool, device=As.device)
+    for cfg in _NBR_CONFIGS:
+        try:
+            _run_nbr(As, P, out, iC2_flat, nC2, nt, nt0, Th, cfg)
+            ok = torch.equal(out, ref)
+        except Exception as e:
+            logger.debug(f'neighbour-last peaks config {cfg} failed to run: {e}')
+            continue
+        if not ok:
+            logger.debug(f'neighbour-last peaks config {cfg} is not identical')
+            continue
+        _NBR_CHOICE = cfg
+        logger.info(
+            f'neighbour-last peaks enabled: identical to the stock peak '
+            f'selection on the first batch ({ref.numel():,} elements), '
+            f'config {cfg}')
+        return out
+    _NBR_CHOICE = False
+    logger.info('neighbour-last peaks disabled: no identical config on this '
+                'device; using the full neighbour max')
+    return None
