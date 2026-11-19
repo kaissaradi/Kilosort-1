@@ -308,6 +308,10 @@ def _sort(filename, results_dir, probe, settings, data_dtype, device, do_CAR,
         log_performance(logger, 'info', 'Resource usage before sorting')
         log_thread_count(logger)
 
+        # Every step from tic0 to the total runtime has its own row in the
+        # runtime table (utils.log_sorting_summary); this one is the set-up.
+        ops['runtime_setup'] = time.time() - tic0
+
         # Set preprocessing and drift correction parameters
         ops = compute_preprocessing(ops, device, tic0=tic0, file_object=file_object)
         np.random.seed(1)
@@ -323,10 +327,13 @@ def _sort(filename, results_dir, probe, settings, data_dtype, device, do_CAR,
 
         # Save preprocessing steps
         if save_preprocessed_copy:
+            tic = time.time()
             io.save_preprocessing(results_dir / 'temp_wh.dat', ops, bfile)
             log_performance(logger, 'info', 'Resource usage after saving preprocessing.',
                             reset=True)
+            ops['runtime_preproc_copy'] = time.time() - tic
 
+        tic = time.time()
         logger.info('Generating drift plots ...')
         # st0 will be None if nblocks = 0 (no drift correction)
         if st0 is not None:
@@ -337,6 +344,7 @@ def _sort(filename, results_dir, probe, settings, data_dtype, device, do_CAR,
             else:
                 kplots.plot_drift_amount(ops, results_dir, tmin=settings['tmin'])
                 kplots.plot_drift_scatter(st0, results_dir, tmin=settings['tmin'])
+        ops['runtime_plots'] = time.time() - tic
 
         # Sort spikes and save results
         st,tF, Wall0, clu0 = detect_spikes(
@@ -346,6 +354,7 @@ def _sort(filename, results_dir, probe, settings, data_dtype, device, do_CAR,
 
         log_thread_count(logger)
 
+        tic = time.time()
         if gui_sorter is not None:
             logger.info('Generating diagnostic plots ...')
             gui_sorter.Wall0 = Wall0
@@ -357,6 +366,7 @@ def _sort(filename, results_dir, probe, settings, data_dtype, device, do_CAR,
             kplots.plot_diagnostics(Wall0, clu0, ops, results_dir)
         else:
             logger.info('Skipping diagnostic plots (save_plots=False).')
+        ops['runtime_plots'] += time.time() - tic
 
         clu, Wall, st, tF = cluster_spikes(
             st, tF, ops, device, bfile, tic0=tic0, progress_bar=progress_bar,
@@ -379,8 +389,10 @@ def _sort(filename, results_dir, probe, settings, data_dtype, device, do_CAR,
 
         # Units that the EI and the spike trains call one neuron (burst or
         # size splits, double detections). Axonal copies are labelled at export.
+        tic = time.time()
         from kilosort import same_neuron
         st, clu, tF, Wall = same_neuron.run(ops, bfile, st, clu, tF, Wall, device)
+        ops['runtime_same_neuron'] = time.time() - tic
 
         ops, similar_templates, is_ref, est_contam_rate, kept_spikes = \
             save_sorting(
@@ -1175,6 +1187,7 @@ def detect_spikes(ops, device, bfile, tic0=np.nan, progress_bar=None,
     log_thread_count(logger)
 
     # Template discovery: detect spikes in the residual and add new templates
+    tic = time.time()
     if ops['settings'].get('discover_templates', False):
         Wall3 = discover_templates(
             ops, bfile, Wall3, device=device,
@@ -1185,6 +1198,7 @@ def detect_spikes(ops, device, bfile, tic0=np.nan, progress_bar=None,
     if not use_ei:
         from kilosort import collision_templates
         Wall3 = collision_templates.drop_collision_templates(ops, Wall3)
+    ops['runtime_tprep'] = time.time() - tic
 
     tic = time.time()
     logger.info(' ')
@@ -1364,12 +1378,14 @@ def cluster_spikes(st, tF, ops, device, bfile, tic0=np.nan, progress_bar=None,
 
     # A unit that is the sum of two neighbouring units is their collisions,
     # recorded as one spike each. Give those spikes back to the pair.
+    tic = time.time()
     from kilosort import collision_templates
     Wall, clu, st, tF = collision_templates.resolve_collision_units(
         ops, Wall, clu, st, tF)
     st, clu, tF = template_matching.drop_spikes_outside_recording(
         st, clu, tF, bfile.n_samples, 'collision units')
     _trace('stage6_collision_units', st=st, clu=clu)
+    ops['runtime_collision'] = time.time() - tic
 
     log_cuda_details(logger)
     log_performance(logger, 'info', 'Resource usage after clustering',

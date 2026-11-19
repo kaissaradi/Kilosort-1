@@ -409,8 +409,11 @@ def log_sorting_summary(ops, log=None, level=None):
     log_fn(' ')
     log_fn('Runtime by step')
     log_fn('-'*56)
-    for name, key in step_keys.items():
-        log_fn(_format_runtime(ops, name, key))
+    total = ops['runtime']
+    rows = _runtime_rows(ops)
+    for name, step in rows:
+        log_fn(_format_runtime(total, name, step))
+    log_fn(_format_runtime(total, 'sum of steps', sum(s for _, s in rows)))
 
     gpu = True if ops['usage_postproc']['gpu'] is not None else False
     log_fn(' ')
@@ -420,9 +423,39 @@ def log_sorting_summary(ops, log=None, level=None):
         log_fn(_format_usage(ops, name, key, gpu))
     log_fn('*'*56)
 
-def _format_runtime(ops, name, key):
-    total = ops['runtime']
-    step = ops['runtime_' + key]
+def _runtime_rows(ops):
+    """(name, seconds) for every timed step of the sort, in order.
+
+    The rows cover the sort from its start to `ops['runtime']`, so they sum to
+    the total up to logging between steps. A step this sort did not run has no
+    key in `ops` and no row (older results have only the stock rows). The
+    axonal labels are timed inside the export, so 'postprocessing' is the
+    export without them; `ops['runtime_postproc']` itself is unchanged.
+    """
+    axonal = ops.get('axonal_label')
+    axonal = axonal.get('runtime') if isinstance(axonal, dict) else None
+    rows = [
+        ('setup', ops.get('runtime_setup')),
+        ('preprocessing', ops['runtime_preproc']),
+        ('drift corr', ops['runtime_drift']),
+        ('save preproc. copy', ops.get('runtime_preproc_copy')),
+        ('plots', ops.get('runtime_plots')),
+        ('spike det. (univ)', ops['runtime_st0']),
+        ('cluster (temp)', ops['runtime_clu0']),
+        ('template prep', ops.get('runtime_tprep')),
+        ('spike det. (learn)', ops['runtime_st']),
+        ('cluster (final)', ops['runtime_clu']),
+        ('cluster merge', ops['runtime_merge']),
+        ('coincidence merge', ops.get('runtime_coincidence_merge')),
+        ('collision units', ops.get('runtime_collision')),
+        ('residual recluster', ops.get('runtime_residual')),
+        ('same-neuron merge', ops.get('runtime_same_neuron')),
+        ('axonal labels', axonal),
+        ('postprocessing', ops['runtime_postproc'] - (axonal or 0)),
+    ]
+    return [(name, step) for name, step in rows if step is not None]
+
+def _format_runtime(total, name, step):
     pct = step / total * 100
     return f"{(name + ':'):<27} {step:>15.1f}s {('(' + f'{pct:.2f}' + ') %'):>10}"
 
