@@ -69,10 +69,13 @@ def _batch_positions(ops, bfile, st, mode):
     return ib, xy1
 
 
-def unit_eis(ops, bfile, st, clu, n_units, mode, device=torch.device('cuda'), seed=0):
+def unit_eis(ops, bfile, st, clu, n_units, mode, device=torch.device('cuda'), seed=0,
+             return_shift=False, batches=None):
     """Return (E, cnt): E (n_units, n_chan, nt) whitened EIs in the peel's template frame, cnt spikes averaged.
 
     Units with fewer than MIN_SPIKES sampled spikes get an all-zero EI (cnt tells the caller).
+    return_shift: also return shift (n_units,): the EI trough sits `shift` samples after the unit's spike times.
+    batches: only spikes in these batches are averaged (None: all batches).
     """
     nt = ops['nt']
     S = ALIGN_SLACK
@@ -80,6 +83,8 @@ def unit_eis(ops, bfile, st, clu, n_units, mode, device=torch.device('cuda'), se
     ib, xy1 = _batch_positions(ops, bfile, st, mode)
     NTpad = int(bfile.NT) + 2 * int(bfile.nt)
     ok = (xy1 - nt // 2 - S >= 0) & (xy1 + nt // 2 + S < NTpad) & (clu >= 0) & (clu < n_units)
+    if batches is not None:
+        ok &= np.isin(ib, batches)
     # every unit gets up to MAX_SPIKES_PER_UNIT spikes drawn from the whole recording: sampling a subset of batches
     # leaves units with few spikes without an EI, and they would drop out of the peel
     rng = np.random.default_rng(seed)
@@ -134,6 +139,8 @@ def unit_eis(ops, bfile, st, clu, n_units, mode, device=torch.device('cuda'), se
                 f'{np.unique(ib[idx]).size} batches; significant channels per unit median '
                 f'{float(nk.median()) if nk.numel() else 0:.0f}; |shift| median '
                 f'{float(shift[good].abs().float().median()) if good.any() else 0:.0f} samples')
+    if return_shift:
+        return E, cnt, shift
     return E, cnt
 
 

@@ -137,6 +137,39 @@ def _size_aware_split(xproj, labels):
                 and sep >= _SPLIT_MIN_SEP)
 
 
+def heldout_projection(Xs, labels):
+    """Projection of every row of Xs on a ridge direction fitted WITHOUT it.
+
+    Xs (n, d) float64 with a constant last column, labels +-1. Two folds,
+    stratified and deterministic (alternate members of each class); each fold
+    is projected on the direction fitted to the other. With fewer than
+    _HELDOUT_MIN_CLASS rows in either class: one in-sample fit.
+    """
+    pos = labels > 0
+    neg = labels < 0
+    if min(pos.sum(), neg.sum()) < _HELDOUT_MIN_CLASS:
+        return Xs @ _ridge_direction(Xs, labels)
+    fold = np.zeros(labels.size, dtype=bool)
+    for m in (pos, neg):
+        fold[np.flatnonzero(m)[1::2]] = True
+    xproj = np.empty(labels.size)
+    for f in (fold, ~fold):
+        xproj[f] = Xs[f] @ _ridge_direction(Xs[~f], labels[~f])
+    return xproj
+
+
+def separable(Xs, labels):
+    """Held-out test: are the two labelled groups of rows two populations?
+
+    True when the held-out projection needs two components of at least
+    _SPLIT_MIN_MINOR spikes (the split test of check_split). None when there
+    are too few rows (< 2 * _SPLIT_MIN_MINOR) to decide.
+    """
+    if labels.size < 2 * _SPLIT_MIN_MINOR:
+        return None
+    return _size_aware_split(heldout_projection(Xs, labels), labels)
+
+
 def check_split(Xd, kk, xtree, iclust, my_clus, member_tables=None):
     """Split score for tree node kk: >= .6 means split (see split()).
 
@@ -168,17 +201,7 @@ def check_split(Xd, kk, xtree, iclust, my_clus, member_tables=None):
     if not np.any(pos) or not np.any(neg):
         return np.zeros(Xs.shape[0], dtype=np.float64), 0.0
 
-    if min(pos.sum(), neg.sum()) < _HELDOUT_MIN_CLASS:
-        xproj = Xs @ _ridge_direction(Xs, labels)
-    else:
-        # Two folds, stratified and deterministic: alternate members of each
-        # class. Each fold is projected on the direction fitted to the other.
-        fold = np.zeros(labels.size, dtype=bool)
-        for m in (pos, neg):
-            fold[np.flatnonzero(m)[1::2]] = True
-        xproj = np.empty(labels.size)
-        for f in (fold, ~fold):
-            xproj[f] = Xs[f] @ _ridge_direction(Xs[~f], labels[~f])
+    xproj = heldout_projection(Xs, labels)
 
     # Always scored, so KS4_SPLIT_STATS keeps its imin/edge/outside columns.
     score = bimod_score(xproj)

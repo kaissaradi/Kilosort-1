@@ -377,6 +377,11 @@ def _sort(filename, results_dir, probe, settings, data_dtype, device, do_CAR,
             st, clu, tF = template_matching.drop_spikes_outside_recording(
                 st, clu, tF, bfile.n_samples, 'residual recluster')
 
+        # Units that the EI and the spike trains call one neuron (burst or
+        # size splits, double detections). Axonal copies are labelled at export.
+        from kilosort import same_neuron
+        st, clu, tF, Wall = same_neuron.run(ops, bfile, st, clu, tF, Wall, device)
+
         ops, similar_templates, is_ref, est_contam_rate, kept_spikes = \
             save_sorting(
                 ops, results_dir, st, clu, tF, Wall, bfile.imin, tic0,

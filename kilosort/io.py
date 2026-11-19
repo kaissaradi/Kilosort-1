@@ -567,6 +567,18 @@ def save_to_phy(st, clu, tF, Wall, probe, ops, imin, results_dir=None,
     # write properties to *.tsv
     stypes = ['ContamPct', 'Amplitude', 'KSLabel']
     ks_labels = [['mua', 'good'][int(r)] for r in is_ref]
+    # Axonal copies: label, no spike changes (kilosort.axonal_copies).
+    from kilosort import axonal_copies
+    if not axonal_copies.disabled():
+        tic_ax = time.time()
+        table, copy_side = axonal_copies.copy_pairs(
+            spike_times, spike_clusters, templates, channel_positions, fs=ops['fs'])
+        ks_labels = axonal_copies.write_tables(results_dir, table, copy_side, ks_labels)
+        ops['axonal_label'] = dict(done=True, n_copy_pairs=len(table),
+                                   n_labelled=len(copy_side),
+                                   runtime=time.time() - tic_ax)
+        logger.info(f'axonal copies: {len(table)} copy pairs, {len(copy_side)} units '
+                    f"labelled '{axonal_copies.AXONAL}' in {time.time() - tic_ax:.1f}s")
     props = [est_contam_rate*100, template_amplitudes, ks_labels]
     for stype, prop in zip(stypes, props):
         with open((results_dir / f'cluster_{stype}.tsv'), 'w') as f:
