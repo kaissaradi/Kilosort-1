@@ -1,18 +1,59 @@
 """Axonal-copy labelling: which unit repeats another unit's spikes at one lag?
 
-Ported from MEA-fieldlab validation/sorter_qa/gtqc_report (axonal_copies.py
-best_copy / copy_table and remove_axonal_copies.py --mode mark --direction
-mutual), so the sorter writes the labels itself. No spike changes.
+Started as a port of MEA-fieldlab validation/sorter_qa/gtqc_report
+(axonal_copies.py best_copy / copy_table, remove_axonal_copies.py --mode mark);
+the rule below follows the same-neuron step (kilosort.same_neuron) instead of the
+script's. No spike changes.
 
-A pair (u, v) is a copy pair when >= COPY of u's spikes have a spike of v at
-one lag (+-HALF samples, lag within +-MAXLAG, main template channels <= R_UM
-apart; units with >= MIN_UNIT spikes). Every pair is listed in
-cluster_axonal.tsv (cluster_id, partner, lag_samples, copy_frac, partner_frac,
-velocity_m_s, action = 'marked'). The copy side of each pair is the less
-negative-dominant unit (template polarity (max + min) / (max - min) on its main
-channel); it gets the label 'axonal' in cluster_KSLabel.tsv and
-cluster_group.tsv and a row in cluster_AxonalCopyOf.tsv (cluster_id,
-AxonalCopyOf, KSLabel_before).
+Rule (units with >= MIN_UNIT spikes, main template channels <= R_UM apart)
+--------------------------------------------------------------------------
+Lag      the peak of the pair's cross-correlogram over -MAXLAG..MAXLAG: the lag
+         with most pairs inside one (2*HALF+1)-sample window (best_copy).
+         Candidates have >= CAND of the smaller unit's spikes in that window
+         beyond chance (the two rates over the recording); each pair is
+         searched once, from its smaller unit.
+Shadow   the detection shadow exists only where one site sees both units:
+         main channels within same_neuron's candidate range (PITCHES x
+         same_neuron._pitch). There |lag| < SHADOW_MS is a double detection
+         (same_neuron's business), never a copy. Farther apart any lag >= 1
+         sample is propagation (data019 593/18: 0.2 ms at 250 um). Lag 0 is
+         never a copy. Lag-matched pairs inside the shadow (1 sample when far)
+         are not counted.
+Shared   a unit's spikes with a partner spike at the lag (+-HALF, outside the
+         shadow), minus the count the 10-30 ms flank of the same correlogram
+         predicts by chance.
+Rest     a unit's other spikes. Are they the shared neuron's events that the
+         partner missed? The partner's spikes around the lag (HALF <
+         |dt - lag| <= REF_MS) are then that neuron's own spikes inside its
+         refractory period: absent. (Not from same_neuron's REST_MS: a copy is
+         one event at one lag +-HALF; with the ring from REST_MS, data019 pairs
+         with lags spread over +-0.75 ms passed, 3 of them CCG 'synchrony'.)
+         The rest's share of the neuron is 1 - observed / expected (expected from the flank, as same_neuron.refractory_counts);
+         no evidence (0) when expected < MIN_EXP. Two coupled neurons (gap
+         junctions also give a sharp peak at a short lag) have no such dip.
+Synchrony  either unit's rest holds MORE partner spikes around the lag than
+         expected (Poisson upper tail <= DIP_P): the pair is two neurons firing
+         together (or one neuron's burst), not one event seen twice; it fails,
+         as in the same-neuron step.
+Parent   the unit that holds the neuron more completely: more neuron events
+         = shared + rest share x rest (point estimate; a rest with no power
+         counts as the unit's own neuron). Not the template polarity: on data019
+         that picked the big, complete unit as the copy.
+Copy     the other unit, labelled when its neuron events are >= COPY of its
+         spikes: shared + the rest's share at the lower bound of its one-sided
+         (1 - DIP_P) Poisson interval. A copy with most spikes from another
+         neuron (a mixture) is not labelled: a second neuron is never dropped.
+         A unit that is the copy in several pairs takes the parent with the
+         largest fraction.
+Chains   a copy whose parent is itself a labelled copy points to the root
+         parent; in a cycle the weakest label (lowest fraction) is dropped.
+
+Every labelled pair is listed in cluster_axonal.tsv (cluster_id = copy,
+partner = the parent it was measured against, lag_samples = copy time - parent time, copy_frac = the copy's
+neuron-event fraction, partner_frac = the parent's shared fraction,
+velocity_m_s, action = 'marked'). The copy gets the label 'axonal' in
+cluster_KSLabel.tsv and cluster_group.tsv and a row in cluster_AxonalCopyOf.tsv
+(cluster_id, AxonalCopyOf = root parent, KSLabel_before).
 
 Sample constants are those of the script at 20 kHz and scale with fs.
 KILOSORT_NO_AXONAL_LABEL=1 skips the labelling (a check switch, not a setting).
@@ -21,9 +62,14 @@ import os
 
 from numba import njit, prange
 import numpy as np
+from scipy.stats import chi2, poisson
+
+from kilosort.same_neuron import (SHADOW_MS, REF_MS, FLANK_MS, MIN_EXP, DIP_P, PITCHES,
+                                  pair_diffs, _samples, _pitch)
 
 R_UM, MAXLAG, HALF, COPY = 600.0, 50, 5, 0.5   # MAXLAG, HALF in samples at 20 kHz
-PRUNE = 0.2
+CAND = 0.1              # candidate pair: >= CAND of one unit's spikes in the lag window
+PRUNE = CAND            # best_copy gives up below this many pairs per spike
 MIN_UNIT = 50
 AXONAL = 'axonal'
 
@@ -115,16 +161,89 @@ def pair_upper_bounds(st, cl, n_units, fs=20000):
     return _window_bounds(bins, units, by_unit, starts, int(n_units), K)
 
 
-def copy_table(st, cl, T, cp, fs=20000):
-    """Per unit (>= MIN_UNIT spikes): polarity, best copy partner, lag, distance,
-    velocity. st, cl: spike times / clusters; T: templates (n_units, nt, n_chan);
-    cp: channel positions (n_chan, 2). Returns (rows, trains, n_spikes).
+def _shadow(fs, near):
+    """Shadow in samples: SHADOW_MS for units at one site, else 1 (lag 0 only)."""
+    return _samples(SHADOW_MS, fs) if near else 1
 
-    Only partners that can reach COPY (pair_upper_bounds) are compared. A row with
-    copy_frac >= COPY is the script's row exactly (the skipped partners are below
-    COPY, so they cannot be the first maximum); a row below COPY may name a
-    different partner than the script's, and no output uses those rows.
-    """
+
+def lag_matched(ta, tb, lag, fs=20000, near=True):
+    """Boolean per spike of sorted ta: a spike of sorted tb at tb - ta within lag +- HALF,
+    pairs inside the shadow not counted (they are double detections)."""
+    _, half = _scaled(fs)
+    sh = _shadow(fs, near)
+    lo, hi = lag - half, lag + half
+    if lag > 0:
+        lo = max(lo, sh)
+    else:
+        hi = min(hi, -sh)
+    out = np.zeros(ta.size, bool)
+    if tb.size == 0 or lo > hi:
+        return out
+    i = np.searchsorted(tb, ta + lo)
+    ok = i < tb.size
+    out[ok] = tb[i[ok]] <= ta[ok] + hi
+    return out
+
+
+def _counts_around(ta, tb, lag, fs):
+    """(ref, flank, w_ref, w_flank, w_window): pairs (spike of ta, spike of tb) with
+    e = tb - ta - lag in HALF < |e| <= REF_MS and FLANK_MS[0] < |e| <= FLANK_MS[1], and the
+    samples spanned by those bands and by the lag window |e| <= HALF."""
+    _, half = _scaled(fs)
+    rl, rh = half, _samples(REF_MS, fs)
+    fl, fh = _samples(FLANK_MS[0], fs), _samples(FLANK_MS[1], fs)
+    ae = np.abs(pair_diffs(ta + lag, tb, fh))
+    return (int(((ae > rl) & (ae <= rh)).sum()), int(((ae > fl) & (ae <= fh)).sum()),
+            2 * (rh - rl), 2 * (fh - fl), 2 * half + 1)
+
+
+def side_evidence(ta, tb, lag, fs=20000, near=True):
+    """Unit a against partner b at lag (tb ~ ta + lag). Returns dict:
+    n, shared (lag-matched spikes minus chance), rest, rest_share (point estimate, None
+    without power), rest_low (lower bound, 0 without power), events (shared + point
+    share x rest, rest counted fully without power), frac (shared + rest_low x rest) / n."""
+    m = lag_matched(ta, tb, lag, fs, near)
+    n, n_m = ta.size, int(m.sum())
+    _, flank_all, _, w_fl, w_win = _counts_around(ta, tb, lag, fs)
+    chance = flank_all * w_win / w_fl
+    shared = max(n_m - chance, 0.0)
+    rest = ta[~m]
+    obs, flank, w_ref, w_fl, _ = _counts_around(rest, tb, lag, fs)
+    exp = flank * w_ref / w_fl
+    if exp >= MIN_EXP:
+        share = float(np.clip(1.0 - obs / exp, 0.0, 1.0))
+        upper = chi2.ppf(1.0 - DIP_P, 2 * (obs + 1)) / 2.0     # one-sided Poisson upper bound
+        low = float(np.clip(1.0 - upper / exp, 0.0, 1.0))
+    else:
+        share, low = None, 0.0
+    n_rest = rest.size
+    events = shared + (1.0 if share is None else share) * n_rest
+    excess = bool(obs > exp and poisson.sf(obs - 1, max(exp, 1e-9)) <= DIP_P)
+    return dict(n=int(n), matched=n_m, shared=float(shared), rest=int(n_rest), obs=obs,
+                exp=float(exp), rest_share=share, rest_low=low, events=float(events), excess=excess,
+                frac=float((shared + low * n_rest) / max(n, 1)))
+
+
+def judge_pair(ta, tb, lag, fs=20000, near=True):
+    """A candidate pair (a, b) at lag (tb ~ ta + lag); near: main channels within
+    same_neuron's candidate range. Returns dict kind ('double detection', 'synchrony' or
+    'copy'), copy (0 = a, 1 = b), frac (the copy's neuron-event fraction), lag (copy time -
+    parent time), ev_a, ev_b (side_evidence)."""
+    if abs(lag) < _shadow(fs, near):
+        return dict(kind='double detection', copy=None, frac=0.0, lag=lag, ev_a=None, ev_b=None)
+    ea, eb = side_evidence(ta, tb, lag, fs, near), side_evidence(tb, ta, -lag, fs, near)
+    # parent = more neuron events; equal (no power either side, same counts): more spikes
+    copy = 0 if (ea['events'], ea['n']) < (eb['events'], eb['n']) else 1
+    kind = 'synchrony' if (ea['excess'] or eb['excess']) else 'copy'
+    return dict(kind=kind, copy=copy, frac=(ea, eb)[copy]['frac'],
+                lag=(lag if copy == 1 else -lag), ev_a=ea, ev_b=eb)
+
+
+def copy_table(st, cl, T, cp, fs=20000):
+    """Candidate pairs and their judgement. st, cl: spike times / clusters; T: templates
+    (n_units, nt, n_chan); cp: channel positions (n_chan, 2). Returns (rows, trains, n_spikes);
+    one row per candidate pair (copy, parent, lag = copy - parent, frac, partner_frac,
+    dist_um, velocity_m_s, polarity of both, evidence of both)."""
     st = np.asarray(st).astype(np.int64).ravel()
     cl = np.asarray(cl).astype(np.int64).ravel()
     nu = max(T.shape[0], int(cl.max()) + 1 if cl.size else 0)
@@ -144,53 +263,82 @@ def copy_table(st, cl, T, cp, fs=20000):
     live = np.flatnonzero(n_sp >= MIN_UNIT)
     pos = cp[mc]
     ub = pair_upper_bounds(st, cl, nu, fs) if cl.size else np.zeros((nu, nu), np.int64)
-    rows = []
+    _, half = _scaled(fs)
+    w = 2 * half + 1
+    dur = float(st.max() - st.min() + 1) if st.size else 1.0
+    near_um = PITCHES * _pitch(np.asarray(cp, float)) * (1 + 1e-6)   # as same_neuron candidates
+    cand = {}
     for u in live:
-        ta = trains[u]
-        nb = live[(live != u) & (np.hypot(*(pos[live] - pos[u]).T) <= R_UM)]
-        nb = nb[ub[u, nb] >= COPY * ta.size]
-        best = (0.0, 0, -1)
+        nb = live[(live > u) & (np.hypot(*(pos[live] - pos[u]).T) <= R_UM)]
+        n_min = np.minimum(n_sp[u], n_sp[nb])
+        # ub counts three bins (3 w samples): chance there is n_u n_v 3 w / dur
+        nb = nb[ub[u, nb] >= CAND * n_min + n_sp[u] * n_sp[nb] * 3 * w / dur]
         for v in nb:
-            f, L = best_copy(ta, trains[v], fs)
-            if L is not None and f > best[0]:
-                best = (f, L, int(v))
-        f, L, v = best
-        dist = float(np.hypot(*(pos[u] - pos[v]))) if v >= 0 else np.nan
-        vel = dist * 1e-6 / (abs(L) / float(fs)) if (v >= 0 and L != 0) else np.inf
-        rows.append(dict(unit=int(u), n=int(ta.size), polarity=float(pol[u]), copy_frac=f,
-                         partner=v, lag=L, dist_um=dist, velocity_m_s=vel))
+            a, b = (u, v) if n_sp[u] <= n_sp[v] else (v, u)
+            f, L = best_copy(trains[a], trains[b], fs)
+            if L is not None and f - n_sp[b] * w / dur >= CAND:
+                cand[(u, v)] = L if a == u else -L          # lag of v after u
+    rows = []
+    for (a, b), L in sorted(cand.items()):
+        near = bool(np.hypot(*(pos[a] - pos[b])) <= near_um)
+        j = judge_pair(trains[a], trains[b], L, fs, near)
+        if j['kind'] == 'double detection':
+            continue
+        c, p = (a, b) if j['copy'] == 0 else (b, a)
+        ec, ep = (j['ev_a'], j['ev_b']) if j['copy'] == 0 else (j['ev_b'], j['ev_a'])
+        lag_cp, frac = j['lag'], j['frac']
+        dist = float(np.hypot(*(pos[c] - pos[p])))
+        vel = dist * 1e-6 / (abs(lag_cp) / float(fs))
+        rows.append(dict(kind=j['kind'], near=near, copy=int(c), parent=int(p), lag=int(lag_cp), frac=frac,
+                         partner_frac=ep['shared'] / max(ep['n'], 1), dist_um=dist,
+                         velocity_m_s=vel, pol_copy=float(pol[c]), pol_parent=float(pol[p]),
+                         ev_copy=ec, ev_parent=ep))
     return rows, trains, n_sp
 
 
-def copy_pairs(st, cl, T, cp, fs=20000):
-    """The copy pairs and the copy side of each, as remove_axonal_copies.py --mode mark.
+def resolve_chains(best):
+    """best = {copy: (parent, frac)} -> {copy: root parent}. A copy whose parent is itself
+    a copy points to the root; in a cycle the weakest label (lowest frac) is dropped."""
+    best = dict(best)
+    while True:
+        cycle = None
+        for c in best:
+            seen, x = [], c
+            while x in best and x not in seen:
+                seen.append(x)
+                x = best[x][0]
+            if x in seen:
+                cycle = seen[seen.index(x):]
+                break
+        if cycle is None:
+            break
+        del best[min(cycle, key=lambda u: (best[u][1], u))]
+    root = {}
+    for c in best:
+        x = c
+        while x in best:
+            x = best[x][0]
+        root[c] = x
+    return root
 
-    Returns (table, copy_side): table = list of (u, v, lag, copy_frac, partner_frac,
-    velocity) sorted by (min, max) unit; copy_side = {copy unit: partner}.
-    """
-    rows, trains, _ = copy_table(st, cl, T, cp, fs)
-    pol = {r['unit']: r['polarity'] for r in rows}
-    pairs = {}
+
+def copy_pairs(st, cl, T, cp, fs=20000):
+    """The labelled pairs. Returns (table, copy_side): table = list of (copy, parent it was
+    measured against, lag, copy_frac, partner_frac, velocity) sorted by copy; copy_side =
+    {copy unit: root parent} (resolve_chains)."""
+    rows, _, _ = copy_table(st, cl, T, cp, fs)
+    best = {}
     for r in rows:
-        if r['copy_frac'] >= COPY and r['partner'] >= 0:
-            key = tuple(sorted((r['unit'], r['partner'])))
-            if key not in pairs or r['copy_frac'] > pairs[key]['copy_frac']:
-                pairs[key] = r
-    table = []
-    for key, r in sorted(pairs.items()):
-        u, v = r['unit'], r['partner']
-        f_vu, _ = best_copy(trains[v], trains[u], fs)
-        table.append((u, v, r['lag'], r['copy_frac'], f_vu, r['velocity_m_s']))
-    copy_side = {}
-    for key, r in pairs.items():
-        u, v = r['unit'], r['partner']
-        cs = u if pol.get(u, 0) > pol.get(v, 0) else v
-        copy_side[cs] = v if cs == u else u
+        if r['kind'] == 'copy' and r['frac'] >= COPY and (r['copy'] not in best or r['frac'] > best[r['copy']]['frac']):
+            best[r['copy']] = r
+    copy_side = resolve_chains({c: (r['parent'], r['frac']) for c, r in best.items()})
+    table = [(c, r['parent'], r['lag'], r['frac'], r['partner_frac'], r['velocity_m_s'])
+             for c, r in sorted(best.items()) if c in copy_side]
     return table, copy_side
 
 
 def write_tables(results_dir, table, copy_side, ks_labels):
-    """cluster_axonal.tsv and cluster_AxonalCopyOf.tsv, byte-for-byte as the script.
+    """cluster_axonal.tsv and cluster_AxonalCopyOf.tsv, in the script's format.
     ks_labels: list of KSLabel per unit before relabelling. Returns the new labels."""
     with open(os.path.join(results_dir, 'cluster_axonal.tsv'), 'w') as fo:
         fo.write('cluster_id\tpartner\tlag_samples\tcopy_frac\tpartner_frac\tvelocity_m_s\taction\n')

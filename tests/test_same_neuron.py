@@ -278,23 +278,25 @@ def test_switch_skips_the_step(scene, monkeypatch):
 # ---------------------------------------------------------------- axonal copies
 
 def _brute_copy_table(st, cl, T, cp):
-    """The script's copy_table (null=False) without the upper-bound pruning."""
+    """copy_table without the upper-bound pruning: every pair within R_UM judged."""
     nu = max(T.shape[0], int(cl.max()) + 1)
-    ptp = np.ptp(T, 1); mc = np.zeros(nu, int); mc[:T.shape[0]] = ptp.argmax(1)
-    w = np.zeros((nu, T.shape[1])); w[:T.shape[0]] = T[np.arange(T.shape[0]), :, mc[:T.shape[0]]]
-    pol = (w.max(1) + w.min(1)) / (w.max(1) - w.min(1) + 1e-9)
+    mc = np.ptp(T, 1).argmax(1); pos = cp[mc]
     trains = [np.sort(st[cl == u]) for u in range(nu)]
-    n_sp = np.array([t.size for t in trains]); live = np.flatnonzero(n_sp >= 50); pos = cp[mc]
+    n_sp = np.array([t.size for t in trains]); live = np.flatnonzero(n_sp >= ax.MIN_UNIT)
+    dur = float(st.max() - st.min() + 1); w = 2 * ax.HALF + 1
     rows = []
-    for u in live:
-        nb = live[(live != u) & (np.hypot(*(pos[live] - pos[u]).T) <= ax.R_UM)]
-        best = (0.0, 0, -1)
-        for v in nb:
-            f, L = ax.best_copy(trains[u], trains[v])
-            if L is not None and f > best[0]:
-                best = (f, L, int(v))
-        rows.append(dict(unit=int(u), polarity=float(pol[u]), copy_frac=best[0], partner=best[2], lag=best[1]))
-    return rows
+    for i, u in enumerate(live):
+        for v in live[i + 1:]:
+            if np.hypot(*(pos[u] - pos[v])) > ax.R_UM:
+                continue
+            a, b = (u, v) if n_sp[u] <= n_sp[v] else (v, u)
+            f, L = ax.best_copy(trains[a], trains[b])
+            if L is None or f - n_sp[b] * w / dur < ax.CAND:
+                continue
+            j = ax.judge_pair(trains[a], trains[b], L)
+            if j['kind'] != 'double detection':
+                rows.append((j['kind'], int((a, b)[j['copy']]), int((b, a)[j['copy']]), j['lag']))
+    return sorted(rows)
 
 
 def _axonal_scene():
@@ -320,9 +322,89 @@ def _axonal_scene():
 def test_copy_table_pruning_keeps_every_copy_row():
     st, cl, T, cp = _axonal_scene()
     fast, _, _ = ax.copy_table(st, cl, T, cp)
-    slow = _brute_copy_table(st, cl, T, cp)
-    pick = lambda rows: [(r['unit'], r['partner'], r['lag'], r['copy_frac']) for r in rows if r['copy_frac'] >= ax.COPY]
-    assert pick(fast) == pick(slow) and len(pick(fast)) >= 3
+    pick = sorted((r['kind'], r['copy'], r['parent'], r['lag']) for r in fast)
+    assert pick == _brute_copy_table(st, cl, T, cp) and sum(r['kind'] == 'copy' for r in fast) >= 2
+
+
+def _two_units(a, b, T=None, far=False):
+    """Units 0 and 1 on channels 0 and 1 (30 um, one site) or 0 and 3 (300 um, far)."""
+    st = np.concatenate([a, b]); cl = np.concatenate([np.zeros(a.size, int), np.ones(b.size, int)])
+    o = np.argsort(st, kind='stable')
+    ch = 3 if far else 1
+    T4 = np.zeros((2, 61, 4))
+    if T is None:
+        T4[0, 20, 0] = -1; T4[1, 20, ch] = -1
+    else:
+        T4[:, :, 0], T4[:, :, ch] = T[:, :, 0], T[:, :, 1]
+    cp = np.array([[0.0, 0.0], [30.0, 0.0], [60.0, 0.0], [300.0, 0.0]])
+    return st[o], cl[o], T4, cp
+
+
+def test_axonal_parent_is_the_complete_unit():
+    """Defect 1: the template-polarity rule called the big, complete unit the copy."""
+    rng = np.random.default_rng(21)
+    a = refractory(rng, 30)
+    c = a[rng.random(a.size) < 0.3] + 20                    # sparse axonal copy, 1 ms later
+    T = np.zeros((2, 61, 2)); t = np.arange(61) - 20
+    T[0, :, 0] = np.exp(-0.5 * (t / 3.0) ** 2) - 0.2         # big unit: positive-dominant
+    T[1, :, 1] = -np.exp(-0.5 * (t / 3.0) ** 2)              # copy: negative-dominant
+    st, cl, T, cp = _two_units(a, c, T)
+    _, copy_side = ax.copy_pairs(st, cl, T, cp)
+    assert copy_side == {1: 0}
+
+
+def test_axonal_lag_inside_shadow_is_not_a_copy():
+    """Defect 2: a peak at |lag| < SHADOW_MS is a double detection (same_neuron), no label."""
+    rng = np.random.default_rng(22)
+    a = refractory(rng, 30)
+    b = a[rng.random(a.size) < 0.8] + 3
+    st, cl, T, cp = _two_units(a, b)
+    assert ax.copy_pairs(st, cl, T, cp)[1] == {}
+    assert ax.judge_pair(np.sort(a), np.sort(b), 3)['kind'] == 'double detection'
+
+
+def test_axonal_far_pair_short_lag_is_a_copy():
+    """The shadow is a one-site property: 300 um apart, a 4-sample lag is propagation."""
+    rng = np.random.default_rng(24)
+    a = refractory(rng, 30)
+    b = a[rng.random(a.size) < 0.8] + 4
+    st, cl, T, cp = _two_units(a, b, far=True)
+    assert ax.copy_pairs(st, cl, T, cp)[1] == {1: 0}
+    st, cl, T, cp = _two_units(a, b)                          # same pair at one site
+    assert ax.copy_pairs(st, cl, T, cp)[1] == {}
+    assert ax.judge_pair(np.sort(a), np.sort(b), 0, near=False)['kind'] == 'double detection'
+
+
+def test_axonal_chains_point_to_the_root_and_cycles_drop_the_weakest():
+    best = {1: (0, 0.9), 2: (1, 0.8),                        # chain 2 -> 1 -> 0
+            3: (4, 0.7), 4: (5, 0.6), 5: (3, 0.8)}           # cycle 3 -> 4 -> 5 -> 3
+    assert ax.resolve_chains(best) == {1: 0, 2: 0, 3: 4, 5: 4}
+
+
+def test_axonal_mixture_copy_needs_the_parents_refractoriness():
+    """Defect 3: a copy whose lag-matched fraction is < COPY is labelled only when its other
+    spikes are the parent's neuron (no parent spike within REF_MS of the lag); a coupled
+    second neuron (independent other spikes) or a jittered relation (synchrony) is not."""
+    rng = np.random.default_rng(23)
+    A = refractory(rng, 30)
+    seen = rng.random(A.size) < 0.6                           # parent sees 60 % of A's events
+    p = A[seen]
+    pick = rng.random(A.size)
+    c_mix = np.sort(np.concatenate([A[seen & (pick < 0.25)], A[~seen & (pick < 0.6)]]) + 20)
+    st, cl, T, cp = _two_units(p, c_mix)
+    rows, _, _ = ax.copy_table(st, cl, T, cp)
+    r = [x for x in rows if x['copy'] == 1][0]
+    assert r['ev_copy']['matched'] / r['ev_copy']['n'] < ax.COPY and r['frac'] >= ax.COPY
+    assert ax.copy_pairs(st, cl, T, cp)[1] == {1: 0}
+    B = refractory(rng, 20)                                   # coupled neuron, own spikes
+    c_coupled = np.sort(np.concatenate([p[rng.random(p.size) < 0.25] + 20, B]))
+    st, cl, T, cp = _two_units(p, c_coupled)
+    assert ax.copy_pairs(st, cl, T, cp)[1] == {}
+    jit = p[rng.random(p.size) < 0.7]
+    c_sync = np.sort(jit + 20 + np.round(rng.normal(0, 8, jit.size)).astype(np.int64))
+    st, cl, T, cp = _two_units(p, c_sync)
+    rows, _, _ = ax.copy_table(st, cl, T, cp)
+    assert ax.copy_pairs(st, cl, T, cp)[1] == {} and all(x['kind'] == 'synchrony' for x in rows)
 
 
 def test_axonal_tables_format(tmp_path):
@@ -335,7 +417,7 @@ def test_axonal_tables_format(tmp_path):
     lines = (tmp_path / 'cluster_axonal.tsv').read_text().splitlines()
     assert lines[0] == 'cluster_id\tpartner\tlag_samples\tcopy_frac\tpartner_frac\tvelocity_m_s\taction'
     assert all(l.endswith('\tmarked') for l in lines[1:]) and len(lines) == 1 + len(table)
-    assert lines[1].split('\t')[:3] == ['0', '1', '20'] or lines[1].split('\t')[:3] == ['1', '0', '-20']
+    assert lines[1].split('\t')[:3] == ['1', '0', '20']          # copy, parent, copy - parent
     lines = (tmp_path / 'cluster_AxonalCopyOf.tsv').read_text().splitlines()
     assert lines == ['cluster_id\tAxonalCopyOf\tKSLabel_before', '1\t0\tgood', '5\t3\tgood']
 
