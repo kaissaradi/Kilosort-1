@@ -1,7 +1,8 @@
 import gc
 import os
 import logging
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 
 import numpy as np
 import torch
@@ -761,6 +762,13 @@ def get_nearest_centers(xy, xcent, ycent):
     return minimum_distance, xcent_pos, ycent_pos
 
 
+# Centers whose CPU split step (maketree + split + new_clusters + templates)
+# runs at once in run(). The results are applied in center order, so the
+# output does not depend on this number. Not a setting. 8 was fastest on the
+# data019 slice (first clustering 25.9 -> 20.3 s; 2 workers 20.7 s).
+SPLIT_WORKERS = min(8, max(1, (os.cpu_count() or 2) // 2))
+
+
 def run(ops, st, tF, mode='template', device=torch.device('cuda'),
         progress_bar=None, clear_cache=False, verbose=False):
 
@@ -795,10 +803,19 @@ def run(ops, st, tF, mode='template', device=torch.device('cuda'),
     total_centers = len(occupied_centers)
     n_templates = int(nearest_center.numel())
     center_ix = {}
-    for lab, idxs in group_indices_by_label(nearest_center.cpu().numpy()).items():
+    nearest_center_np = nearest_center.cpu().numpy()
+    for lab, idxs in group_indices_by_label(nearest_center_np).items():
         ix = torch.zeros(n_templates, dtype=torch.bool)
         ix[idxs] = True
         center_ix[lab] = ix
+    # Spike indices of each center, grouped once. get_data_cpu found them with
+    # ix[PID].nonzero(), a pass over every spike for every center. The groups
+    # are ascending, the order nonzero() returned.
+    center_igood = {
+        lab: torch.from_numpy(idxs.astype(np.int64, copy=False))
+        for lab, idxs in group_indices_by_label(
+            nearest_center_np[iclust_template]).items()}
+    no_spikes = torch.zeros(0, dtype=torch.long)
 
     clu = np.zeros(nsp, 'int32')
     # Collect per-center templates then cat once — avoids O(n_centers)
@@ -872,8 +889,23 @@ def run(ops, st, tF, mode='template', device=torch.device('cuda'),
         nmax += Nfilt
         wall_parts.append(wall_r)
 
-    cpu_pool = ThreadPoolExecutor(1)
-    pending = None
+    # The split step of several centers runs at once on CPU threads while the
+    # main thread clusters the next centers on the GPU. Results are applied
+    # strictly in center order (a FIFO of futures), so clu / nmax / wall_parts
+    # come out exactly as in the serial loop. KS4_SPLIT_STATS and
+    # KS4_CLUSTER_TRACE append per-center rows from the worker, so with either
+    # on there is one worker and the rows keep their order.
+    n_workers = (1 if (os.environ.get('KS4_SPLIT_STATS')
+                       or os.environ.get('KS4_CLUSTER_TRACE'))
+                 else max(1, int(SPLIT_WORKERS)))
+    cpu_pool = ThreadPoolExecutor(n_workers)
+    pending = deque()
+
+    def _drain(keep):
+        """Apply finished centers from the front of the queue, in center
+        order; wait on the oldest while more than `keep` are queued."""
+        while pending and (len(pending) > keep or pending[0].done()):
+            _collect_pending(pending.popleft())
 
     try:
         for jj in prog:
@@ -905,6 +937,7 @@ def run(ops, st, tF, mode='template', device=torch.device('cuda'),
                 Xd, igood, ichan = get_data_cpu(
                     ops, xy, iC, iclust_template_t, tF, ycent[kk], xcent[jj],
                     dmin=dmin, dminx=dminx, ix=ix,
+                    igood=center_igood.get(ii, no_spikes),
                     )
                 if Xd is None:
                     nearby_chans_empty += 1
@@ -923,18 +956,15 @@ def run(ops, st, tF, mode='template', device=torch.device('cuda'),
                         torch.cuda.reset_peak_memory_stats(device)
                     v = True
                 if Xd.shape[0] < 1000:
-                    # This branch reads and advances nmax itself, so the
-                    # previous center must be applied first or the cluster
-                    # ids come out in a different order.
-                    if pending is not None:
-                        _collect_pending(pending)
-                        pending = None
+                    # One cluster. Queued as an already finished result, so it
+                    # is applied (clu, nmax, wall_parts) after the centers
+                    # before it, in center order.
                     iclust = np.zeros(Xd.shape[0], dtype=np.int32)
-                    clu[igood] = iclust + nmax
-                    Nfilt = int(iclust.max() + 1)
-                    nmax += Nfilt
-                    wall_parts.append(
-                        mean_cluster_templates(Xd, iclust, ichan, Nchan, n_pcs))
+                    done = Future()
+                    done.set_result((iclust, igood, mean_cluster_templates(
+                        Xd, iclust, ichan, Nchan, n_pcs)))
+                    pending.append(done)
+                    _drain(n_workers)
                 else:
                     if mode == 'template':
                         st0 = st[igood,0]/ops['fs']
@@ -961,14 +991,6 @@ def run(ops, st, tF, mode='template', device=torch.device('cuda'),
                             else np.asarray(iclust_init))
                     iclust_init = None
 
-                    # The previous center's CPU postprocess ran while
-                    # get_data_cpu and cluster held the GPU. Join it now, in
-                    # center order, so clu / nmax / wall_parts are built in
-                    # exactly the order the serial version built them.
-                    if pending is not None:
-                        _collect_pending(pending)
-                        pending = None
-
                     if clear_cache:
                         if v:
                             log_performance(logger, header='clustering_qr before gc')
@@ -979,9 +1001,14 @@ def run(ops, st, tF, mode='template', device=torch.device('cuda'),
                         if v:
                             log_performance(logger, header='clustering_qr after gc')
 
-                    pending = cpu_pool.submit(
+                    # Earlier centers' split steps ran while get_data_cpu and
+                    # cluster held the GPU. Queue this one; apply the finished
+                    # ones in center order and wait only when more than
+                    # n_workers are queued.
+                    pending.append(cpu_pool.submit(
                         _postprocess, Xd, iclust, iclust0, M, st0,
-                        snaps, iclust_init_np, igood, ichan)
+                        snaps, iclust_init_np, igood, ichan))
+                    _drain(n_workers)
                     if v:
                         # On the main thread: this reads CUDA memory stats.
                         log_performance(
@@ -990,9 +1017,7 @@ def run(ops, st, tF, mode='template', device=torch.device('cuda'),
                 if progress_bar is not None:
                     progress_bar.emit(int((kk+1) / len(ycent) * 100))
 
-        if pending is not None:
-            _collect_pending(pending)
-            pending = None
+        _drain(0)
     except:
         logger.exception(f'Error in clustering_qr.run on center {ii}')
         try:
@@ -1066,7 +1091,9 @@ def mean_cluster_templates(Xd, iclust, ichan, n_chan, n_pcs):
 
 
 def get_data_cpu(ops, xy, iC, PID, tF, ycenter, xcenter, dmin=20, dminx=32,
-                 ix=None, merge_dim=True):
+                 ix=None, merge_dim=True, igood=None):
+    # igood: the spike indices with ix[PID] True, ascending (run() groups them
+    # once for all centers). None: found here.
     # Accept numpy or tensor spike/template ids (export path often tensors).
     # clustering_qr.run hoists a long tensor once; skip redundant conversion.
     if not isinstance(PID, torch.Tensor):
@@ -1088,7 +1115,8 @@ def get_data_cpu(ops, xy, iC, PID, tF, ycenter, xcenter, dmin=20, dminx=32,
             torch.abs(xy[1] - y0) < dmin,
             torch.abs(xy[0] - x0) < dminx
             )
-    igood = ix[PID].nonzero()[:,0]
+    if igood is None:
+        igood = ix[PID].nonzero()[:,0]
 
     if len(igood) == 0:
         return None, None, None

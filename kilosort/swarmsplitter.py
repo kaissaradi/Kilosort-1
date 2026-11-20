@@ -170,16 +170,17 @@ def separable(Xs, labels):
     return _size_aware_split(heldout_projection(Xs, labels), labels)
 
 
-def check_split(Xd, kk, xtree, iclust, my_clus, member_tables=None):
+def check_split(Xd, kk, xtree, iclust, my_clus, member_tables=None, info=None):
     """Split score for tree node kk: >= .6 means split (see split()).
 
     Default: held-out projection + size-aware test, score 1.0 (split) or 0.0.
     Nodes with fewer than 2 * _SPLIT_MIN_MINOR spikes keep the histogram
-    bimod_score of the projection.
+    bimod_score of the projection. info: dict that receives the bimod_score
+    audit numbers (see bimod_score), or None.
     """
     if os.environ.get('KILOSORT_NO_HELDOUT_SPLIT'):
         return _check_split_insample(Xd, kk, xtree, iclust, my_clus,
-                                     member_tables=member_tables)
+                                     member_tables=member_tables, info=info)
     if member_tables is not None:
         ixy = member_tables[int(xtree[kk, 2])][iclust]
     else:
@@ -203,14 +204,17 @@ def check_split(Xd, kk, xtree, iclust, my_clus, member_tables=None):
 
     xproj = heldout_projection(Xs, labels)
 
-    # Always scored, so KS4_SPLIT_STATS keeps its imin/edge/outside columns.
-    score = bimod_score(xproj)
     if xproj.size >= 2 * _SPLIT_MIN_MINOR:
-        score = 1.0 if _size_aware_split(xproj, labels) else 0.0
-    return xproj, score
+        # The histogram score is not used here; it is computed only to fill
+        # the imin/edge/outside columns of KS4_SPLIT_STATS (info given).
+        if info is not None:
+            bimod_score(xproj, info)
+        return xproj, 1.0 if _size_aware_split(xproj, labels) else 0.0
+    return xproj, bimod_score(xproj, info)
 
 
-def _check_split_insample(Xd, kk, xtree, iclust, my_clus, member_tables=None):
+def _check_split_insample(Xd, kk, xtree, iclust, my_clus, member_tables=None,
+                          info=None):
     if member_tables is not None:
         ixy = member_tables[int(xtree[kk, 2])][iclust]
     else:
@@ -247,7 +251,7 @@ def _check_split_insample(Xd, kk, xtree, iclust, my_clus, member_tables=None):
     b = np.linalg.solve(CC, labels @ Xw)
     xproj = Xs @ b
 
-    score = bimod_score(xproj)
+    score = bimod_score(xproj, info)
     return xproj, score
 
 def _parent_edge_lists(xtree):
@@ -291,7 +295,10 @@ def clean_tree(valid_merge, xtree, inode, parent_edges=None):
                 stack.append(int(xtree[i, 1]))
     return
 
-def bimod_score(xproj):
+def bimod_score(xproj, info=None):
+    """Histogram valley score of a projection. info: dict that receives the
+    audit numbers imin / edge / outside for KS4_SPLIT_STATS, or None. Passed
+    per call (no module state), so calls on different threads do not mix."""
     xbin, _ = np.histogram(xproj, _BIMOD_EDGES)
     xbin = gaussian_filter1d(xbin.astype('float32'), 4)
 
@@ -305,9 +312,10 @@ def bimod_score(xproj):
     # true valley off centre, and mass outside [-2, 2] is not binned at all --
     # either way the score describes the wrong place. Record both so the audit
     # can say whether that is happening rather than assuming it is not.
-    _LAST_BIMOD['imin'] = int(imin)
-    _LAST_BIMOD['edge'] = int(imin == 0 or imin == 49)
-    _LAST_BIMOD['outside'] = float(np.mean((xproj < -2.0) | (xproj > 2.0)))
+    if info is not None:
+        info['imin'] = int(imin)
+        info['edge'] = int(imin == 0 or imin == 49)
+        info['outside'] = float(np.mean((xproj < -2.0) | (xproj > 2.0)))
 
     # Empty half of the projection (or all mass outside [-2, 2]) used to make
     # xmin/xm1 → inf/nan and poison split criterion. Treat as non-bimodal.
@@ -332,8 +340,9 @@ SPLIT_CCG_THRESHOLD = 0.25
 # can answer -- a unit that was never split looks identical to one that was
 # never a candidate. So record every decision: the gate that fired, the score it
 # fired on, and the sizes involved.
-_LAST_CCG = {}
-_LAST_BIMOD = {}
+# The CCG and histogram numbers reach split() through per-call dicts (the
+# `info` argument of check_CCG / bimod_score), not module globals, so split()
+# can run for several centers at once.
 _STATS_PATH = os.environ.get('KS4_SPLIT_STATS')
 
 
@@ -536,7 +545,10 @@ def _write_stats(rows):
 
 
 def check_CCG(st1, st2=None, nbins = 500, tbin  = 1/1000, assume_sorted=False,
-              split_ccg_threshold=SPLIT_CCG_THRESHOLD, pair_count=False):
+              split_ccg_threshold=SPLIT_CCG_THRESHOLD, pair_count=False,
+              info=None):
+    # info: dict that receives R12/Q12/Q00/n1/n2 when the metrics are
+    # computed (the amplitude gate and KS4_SPLIT_STATS read them), or None.
     # ACG path: reuse the same array. compute_CCG rebinds sorted views and does
     # not mutate spike times in place, so a defensive copy is wasted memory.
     # pair_count=True asks for the corrected cross test (see
@@ -564,19 +576,21 @@ def check_CCG(st1, st2=None, nbins = 500, tbin  = 1/1000, assume_sorted=False,
     # The veto's own numbers, for KS4_SPLIT_STATS. R12 is a ratio, so a pair
     # with few spikes can land under the threshold on noise alone; the audit
     # cannot tell that from a real refractory dip without seeing the counts.
-    _LAST_CCG['R12'], _LAST_CCG['Q12'], _LAST_CCG['Q00'] = R12, Q12, Q00
-    _LAST_CCG['n1'], _LAST_CCG['n2'] = int(st1.size), int(st2.size)
+    if info is not None:
+        info['R12'], info['Q12'], info['Q00'] = R12, Q12, Q00
+        info['n1'], info['n2'] = int(st1.size), int(st2.size)
     return is_refractory, cross_refractory
 
 def refractoriness(st1, st2, assume_sorted=False,
-                   split_ccg_threshold=SPLIT_CCG_THRESHOLD):
+                   split_ccg_threshold=SPLIT_CCG_THRESHOLD, info=None):
     # compute goodness of st1, st2, and both
     # Production clustering passes time-ordered spike times (global detect order
     # + increasing igood), and boolean masks preserve that order — so callers
     # can set assume_sorted=True to skip two O(n log n) sorts per CCG check.
 
     is_refractory = check_CCG(st1, st2, assume_sorted=assume_sorted,
-                              split_ccg_threshold=split_ccg_threshold)[1]
+                              split_ccg_threshold=split_ccg_threshold,
+                              info=info)[1]
     if is_refractory:
         criterion = 1 # never split
         #print('this is refractory')
@@ -648,8 +662,8 @@ def split(Xd, xtree, tstat, iclust, my_clus, verbose = False, meta = None,
         score = np.nan
         gate = 'mod'
         ix1 = ix2 = None
-        _LAST_CCG.clear()
-        _LAST_BIMOD.clear()
+        ccg_info = {}      # the amplitude gate reads Q12 from it
+        bimod_info = {} if stats is not None else None
         # first mutation is global modularity — reject before membership gathers
         if tstat[kk, 0] < 0.2:
             criterion = -1
@@ -664,10 +678,10 @@ def split(Xd, xtree, tstat, iclust, my_clus, verbose = False, meta = None,
                 # second mutation is based on meta_data
                 criterion = refractoriness(
                     meta[ix1], meta[ix2], assume_sorted=meta_sorted,
-                    split_ccg_threshold=split_ccg_threshold
+                    split_ccg_threshold=split_ccg_threshold, info=ccg_info
                 )
                 if (criterion == 1 and amp_gate
-                        and not _LAST_CCG.get('Q12', np.nan) < .05):
+                        and not ccg_info.get('Q12', np.nan) < .05):
                     # Kept merged only because there are too few spikes to
                     # test the timing (Q00 < .25): require equal amplitude.
                     if nrm is None:
@@ -679,7 +693,8 @@ def split(Xd, xtree, tstat, iclust, my_clus, verbose = False, meta = None,
 
             if criterion == 0:
                 xproj, score = check_split(
-                    Xd, kk, xtree, iclust, my_clus, member_tables=member_tables
+                    Xd, kk, xtree, iclust, my_clus, member_tables=member_tables,
+                    info=bimod_info
                 )
                 # third mutation is bimodality
                 criterion = 2 * (score < .6) - 1
@@ -710,12 +725,12 @@ def split(Xd, xtree, tstat, iclust, my_clus, verbose = False, meta = None,
                 _, uo, ue = _rvi(meta[ix1 | ix2])
             stats.append((kk, n1, n2, float(tstat[kk, 0]), float(tstat[kk, -1]),
                           gate, float(score),
-                          float(_LAST_CCG.get('R12', np.nan)),
-                          float(_LAST_CCG.get('Q12', np.nan)),
-                          float(_LAST_CCG.get('Q00', np.nan)),
-                          int(_LAST_BIMOD.get('imin', -1)),
-                          int(_LAST_BIMOD.get('edge', -1)),
-                          float(_LAST_BIMOD.get('outside', np.nan)),
+                          float(ccg_info.get('R12', np.nan)),
+                          float(ccg_info.get('Q12', np.nan)),
+                          float(ccg_info.get('Q00', np.nan)),
+                          int(bimod_info.get('imin', -1)),
+                          int(bimod_info.get('edge', -1)),
+                          float(bimod_info.get('outside', np.nan)),
                           int(o1), float(e1), int(o2), float(e2),
                           int(uo), float(ue),
                           int(criterion != 1)))

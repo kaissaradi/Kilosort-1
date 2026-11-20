@@ -312,9 +312,19 @@ def extract(ops, bfile, U, device=torch.device('cuda'), progress_bar=None,
             # batch can land before sample 0 and one near the end (last batch,
             # or the one before a short last batch) at or after n_samples.
             # Such a spike has no complete waveform: discard it.
-            t_abs = stt[:,0] - nt - nt//2 + ops['nt0min'] + t_shift
-            outside = (t_abs < 0) | (t_abs >= bfile.n_samples)
-            if bool(outside.any()):
+            # stt[:,0] indexes the padded batch Xres, so the host can bound
+            # t_abs without reading stt. Only a batch whose window reaches
+            # past either end (the first, and the last one or two) can hold
+            # such a spike; every other batch skips the device test and its
+            # GPU->CPU sync.
+            t_lo = - nt - nt//2 + ops['nt0min'] + t_shift
+            t_hi = t_lo + Xres.shape[-1] - 1
+            if t_lo >= 0 and t_hi < bfile.n_samples:
+                outside = None
+            else:
+                t_abs = stt[:,0] - nt - nt//2 + ops['nt0min'] + t_shift
+                outside = (t_abs < 0) | (t_abs >= bfile.n_samples)
+            if outside is not None and bool(outside.any()):
                 stt = stt[~outside,:]
                 xfeat = xfeat[:,~outside,:]
                 amps = amps[~outside,:]
@@ -380,7 +390,11 @@ def align_U(U, ops, device=torch.device('cuda')):
     Uex = torch.einsum('xyz, zt -> xty', U, ops['wPCA'])
     X = Uex.reshape(-1, ops['Nchan']).T
     X = conv1d(X.unsqueeze(1), ops['wTEMP'].unsqueeze(1), padding=ops['nt']//2)
-    Xmax = X.abs().max(0)[0].max(0)[0].reshape(-1, ops['nt'])
+    # max|x| == max(max x, -min x) exactly; X.abs() was a second full copy of X
+    # (4.1 GB on macaque 20260511A/data003, 512 ch) and ran the 12 GB card out
+    # of memory.
+    Xmax = torch.maximum(X.amax((0, 1)), -X.amin((0, 1))).reshape(-1, ops['nt'])
+    del X
     imax = torch.argmax(Xmax, 1)
 
     Unew = Uex.clone()

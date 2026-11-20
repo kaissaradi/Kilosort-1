@@ -342,13 +342,15 @@ def test_auto_correlogram_unchanged_by_pair_count(monkeypatch):
     for st in trains:
         _set_switches(monkeypatch)
         ref_ccg = CCG.check_CCG(st)
-        ref_sw = swarmsplitter.check_CCG(st)
-        ref_last = dict(swarmsplitter._LAST_CCG)
+        ref_last = {}
+        ref_sw = swarmsplitter.check_CCG(st, info=ref_last)
         for off in (False, True):
             _set_switches(monkeypatch, off=off)
             assert CCG.check_CCG(st, pair_count=True) == ref_ccg
-            assert swarmsplitter.check_CCG(st, pair_count=True) == ref_sw
-            assert dict(swarmsplitter._LAST_CCG) == ref_last
+            last = {}
+            assert swarmsplitter.check_CCG(st, pair_count=True,
+                                           info=last) == ref_sw
+            assert last == ref_last
 
 
 def test_default_cross_call_is_the_old_test(monkeypatch):
@@ -361,9 +363,9 @@ def test_default_cross_call_is_the_old_test(monkeypatch):
     assert CCG.check_CCG(A, B, acg_threshold=0.2, ccg_threshold=0.2) == want
     assert CCG.check_CCG(A, B, acg_threshold=0.2, ccg_threshold=0.2,
                          pair_count=False) == want
-    swarmsplitter.check_CCG(A, B)
-    assert (swarmsplitter._LAST_CCG['R12'], swarmsplitter._LAST_CCG['Q12'],
-            swarmsplitter._LAST_CCG['Q00']) == (R12, Q12, Q00)
+    last = {}
+    swarmsplitter.check_CCG(A, B, info=last)
+    assert (last['R12'], last['Q12'], last['Q00']) == (R12, Q12, Q00)
 
 
 def test_cut_neuron_passes_cross_test(monkeypatch):
@@ -410,8 +412,10 @@ def test_swarmsplitter_uses_pair_count(monkeypatch):
     _, Q_old, _ = _metrics(A, B, cross=False)
 
     def run(**kw):
-        flags = [bool(v) for v in swarmsplitter.check_CCG(A, B, **kw)]
-        return flags[1], swarmsplitter._LAST_CCG['Q12']
+        last = {}
+        flags = [bool(v) for v in swarmsplitter.check_CCG(A, B, info=last,
+                                                          **kw)]
+        return flags[1], last['Q12']
 
     _set_switches(monkeypatch)
     assert run(pair_count=True) == (True, Q_new)

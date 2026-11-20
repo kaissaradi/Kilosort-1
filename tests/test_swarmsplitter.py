@@ -373,10 +373,18 @@ def _run_timing_node(monkeypatch, gain2, sparse=True):
         return np.zeros(0), 1.0
 
     monkeypatch.setattr(sw, 'check_split', spy)
+    infos = []
+    real_check_CCG = sw.check_CCG
+
+    def ccg_spy(*args, **kwargs):      # keep the info dict split() passes
+        infos.append(kwargs.get('info'))
+        return real_check_CCG(*args, **kwargs)
+
+    monkeypatch.setattr(sw, 'check_CCG', ccg_spy)
     Xd, tstat, iclust, meta = _timing_node(gain2, sparse)
     xt, _ = sw.split(Xd, _NODE_TREE.copy(), tstat, iclust, _NODE_CLUS,
                      meta=meta)
-    L = dict(sw._LAST_CCG)
+    L = dict(infos[-1])
     assert L['R12'] < sw.SPLIT_CCG_THRESHOLD
     if sparse:
         assert L['Q12'] >= .05 and L['Q00'] < .25
