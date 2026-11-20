@@ -391,7 +391,8 @@ def _sort(filename, results_dir, probe, settings, data_dtype, device, do_CAR,
         # size splits, double detections). Axonal copies are labelled at export.
         tic = time.time()
         from kilosort import same_neuron
-        st, clu, tF, Wall = same_neuron.run(ops, bfile, st, clu, tF, Wall, device)
+        st, clu, tF, Wall = same_neuron.run(ops, bfile, st, clu, tF, Wall, device,
+                                            results_dir=results_dir)
         ops['runtime_same_neuron'] = time.time() - tic
 
         ops, similar_templates, is_ref, est_contam_rate, kept_spikes = \
@@ -1226,6 +1227,8 @@ def detect_spikes(ops, device, bfile, tic0=np.nan, progress_bar=None,
             spike_capacity_hint=int(n_univ_spikes * 1.5) + 10_000, ei=E,
             )
         Wall3 = ei_peel.ei_pcs(ops, E)
+    logger.info(f"peel: {ops.get('n_batches_max_peels', 0)} of {bfile.n_batches} batches "
+                f"reached max_peels ({ops['max_peels']})")
     if os.environ.get('KILOSORT_TRACE_DIR'):
         _trace('stage2_learned', st=st,
                tmain=Wall3.detach().float().norm(dim=1).argmax(dim=1),

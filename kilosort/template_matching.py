@@ -268,6 +268,8 @@ def extract(ops, bfile, U, device=torch.device('cuda'), progress_bar=None,
 
     nxt = _prepare() if n_batches > 0 else None
     ibatch = -1
+    if match_cache is not None:
+        match_cache['n_max_peels'] = 0
     stream_ctx.__enter__()
     try:
         for ibatch in prog:
@@ -359,6 +361,8 @@ def extract(ops, bfile, U, device=torch.device('cuda'), progress_bar=None,
 
     if ibatch >= 0:
         log_performance(logger, 'debug', f'Batch {ibatch}')
+    # Batches whose peel stopped at max_peels (the last extract call's count is kept).
+    ops['n_batches_max_peels'] = int((match_cache or {}).get('n_max_peels', 0))
 
     isort = np.argsort(st[:k,0])
     st = st[isort]
@@ -628,6 +632,9 @@ def run_matching(ops, X, U, ctc, device=torch.device('cuda'), unit_cache=None,
                                              ctc, ctc_p, tiwave, trange, nt, n)
         if colmax is not None:
             colmax.update(B, iX, iY, only_live, nt)
+    else:
+        # The max_peels cap ended this batch, not the threshold (counted per extract).
+        unit_cache['n_max_peels'] = unit_cache.get('n_max_peels', 0) + 1
 
     if (k > 0 and not use_lam
             and not os.environ.get('KILOSORT_NO_PAIR_REFIT')):

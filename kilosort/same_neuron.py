@@ -286,10 +286,14 @@ def _sample_rows(rows, k):
     return rows[np.linspace(0, rows.size - 1, k).round().astype(np.int64)]
 
 
-def find_merges(ops, bfile, st, clu, n_units, device, E=None, cnt=None, shift=None):
+def find_merges(ops, bfile, st, clu, n_units, device, E=None, cnt=None, shift=None,
+                info=None):
     """Return (target, offset, dropped, log): target[u] = the unit u's spikes go to,
     offset[u] = samples to subtract from u's spike times, dropped = bool per row of st
-    (double detections removed), log = list of dicts (one per pair tested)."""
+    (double detections removed), log = list of dicts (one per pair tested).
+    info: optional dict, filled with main (EI main channel per unit, -1 without an EI),
+    cand (every candidate pair within PITCHES pitches: pairs, dist, cos) and skipped
+    (pairs already in one group when their turn came)."""
     tic = time.time()
     fs = float(ops['fs'])
     t_all = np.asarray(st[:, 0]).astype(np.int64)
@@ -321,6 +325,11 @@ def find_merges(ops, bfile, st, clu, n_units, device, E=None, cnt=None, shift=No
     pairs = np.stack([idx[ii], idx[jj]], 1) if ii.size else np.zeros((0, 2), np.int64)
     max_lag = max(1, _samples(EI_LAG_MS, fs))
     cos, lag = ei_similarity(E, pairs, max_lag)
+    if info is not None:
+        info['main'] = np.where(alive, main, -1).astype(np.int64)
+        info['cand'] = dict(pairs=np.asarray(pairs).copy(), dist=np.asarray(d[ii, jj]).copy(),
+                            cos=np.asarray(cos).copy())
+        info['skipped'] = []
     keep = cos >= EI_COS
     pairs, cos, lag = pairs[keep], cos[keep], lag[keep]
     logger.info(f'same-neuron candidates: {keep.size} unit pairs within {PITCHES:g} pitches '
@@ -379,6 +388,8 @@ def find_merges(ops, bfile, st, clu, n_units, device, E=None, cnt=None, shift=No
         i, j, o_ij = pair_offset(k)
         ri, rj = root[i], root[j]
         if ri == rj:
+            if info is not None:
+                info['skipped'].append((i, j))
             continue
         # frame of rj relative to ri: t_rj = t_ri + O
         O = off[i] + o_ij - off[j]
@@ -448,6 +459,50 @@ def _separable_many(ops, bfile, E, reqs, rows_of, t_all, ib_all, device):
     return out
 
 
+PAIR_COLS = ('unit_a', 'unit_b', 'final_a', 'final_b', 'dist_um', 'ei_cos', 'outcome',
+             'merged', 'same_final_unit')
+
+
+def pairs_table(info, log, target):
+    """One row per candidate pair (EI main channels within PITCHES pitches). unit_a/b are the
+    units before the merge, final_a/b after it (the exported cluster ids). outcome is the
+    decide() rule of a tested pair (the merge rule, or why it failed), 'ei_cos_below' (cosine
+    under EI_COS, not tested) or 'already_one_group' (joined through other pairs first)."""
+    cand = info.get('cand')
+    if cand is None:
+        return []
+    target = np.asarray(target)
+    n = target.size
+    remap = np.cumsum(target == np.arange(n)) - 1
+    final = remap[target]
+    tested = {(min(x['unit_a'], x['unit_b']), max(x['unit_a'], x['unit_b'])): x for x in log}
+    skipped = {(min(i, j), max(i, j)) for i, j in info.get('skipped', ())}
+    rows = []
+    for (i, j), dist, c in zip(cand['pairs'], cand['dist'], cand['cos']):
+        i, j = int(i), int(j)
+        key = (min(i, j), max(i, j))
+        x = tested.get(key)
+        if x is not None:
+            outcome, merged = x['rule'], bool(x['merged'])
+        elif key in skipped:
+            outcome, merged = 'already_one_group', False
+        else:
+            outcome, merged = 'ei_cos_below', False
+        rows.append(dict(unit_a=i, unit_b=j, final_a=int(final[i]), final_b=int(final[j]),
+                         dist_um=round(float(dist), 1), ei_cos=round(float(c), 4),
+                         outcome=outcome, merged=merged,
+                         same_final_unit=bool(final[i] == final[j])))
+    return rows
+
+
+def write_pairs_table(results_dir, rows):
+    """results_dir/same_neuron_pairs.tsv, one line per pairs_table row."""
+    with open(os.path.join(str(results_dir), 'same_neuron_pairs.tsv'), 'w') as f:
+        f.write('\t'.join(PAIR_COLS) + '\n')
+        for r in rows:
+            f.write('\t'.join(str(r[c]) for c in PAIR_COLS) + '\n')
+
+
 def apply_merges(ops, st, clu, tF, Wall, target, off, shadow, dropped=None):
     """Remove dropped rows; relabel, move and de-duplicate spikes of merged units; drop
     absorbed units from Wall and renumber. Rows stay aligned and sorted by time.
@@ -497,19 +552,35 @@ def apply_merges(ops, st, clu, tF, Wall, target, off, shadow, dropped=None):
     return st, clu, tF, Wall, n_dup
 
 
-def run(ops, bfile, st, clu, tF, Wall, device):
-    """The step called by run_kilosort._sort. Returns (st, clu, tF, Wall)."""
+def run(ops, bfile, st, clu, tF, Wall, device, results_dir=None):
+    """The step called by run_kilosort._sort. Returns (st, clu, tF, Wall).
+    Also stores ops['same_neuron_main'] (EI main channel of each final unit, see below) and
+    writes results_dir/same_neuron_pairs.tsv when results_dir is given."""
+    ops.pop('same_neuron_main', None)
     if disabled():
         logger.info('same-neuron merge skipped (KILOSORT_NO_SAME_NEURON_MERGE)')
         return st, clu, tF, Wall
     tic = time.time()
     n_units = int(Wall.shape[0])
-    target, off, dropped, log = find_merges(ops, bfile, st, clu, n_units, device)
+    info = {}
+    target, off, dropped, log = find_merges(ops, bfile, st, clu, n_units, device, info=info)
     fs = float(ops['fs'])
     st, clu, tF, Wall, n_dup = apply_merges(ops, st, clu, tF, Wall, target, off,
                                             _samples(SHADOW_MS, fs), dropped)
     from kilosort.template_matching import drop_spikes_outside_recording
     st, clu, tF = drop_spikes_outside_recording(st, clu, tF, bfile.n_samples, 'same-neuron merge')
+    # One main-channel definition: the EI energy argmax that the candidate distance above
+    # uses. A merged unit keeps its root's; -1 = no EI (too few spikes). The axonal labeller
+    # (io.save_to_phy) measures its distances with these.
+    roots = np.flatnonzero(np.asarray(target) == np.arange(n_units))
+    if roots.size == int(Wall.shape[0]):
+        ops['same_neuron_main'] = info['main'][roots]
+    else:
+        logger.warning(f'same-neuron: {roots.size} roots but {int(Wall.shape[0])} units; '
+                       'main channels not stored')
+    pair_rows = pairs_table(info, log, target)
+    if results_dir is not None:
+        write_pairs_table(results_dir, pair_rows)
     merged = [x for x in log if x['merged']]
     rules = {}
     for x in merged:

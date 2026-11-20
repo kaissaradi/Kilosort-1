@@ -5,7 +5,7 @@ at the yield, which is how the isotropic-grid regression survived for months.
 These are all pure numpy: no probe download, no GPU, no recording.
 
 Covered:
-  * the float32 template-grid defect and both remedies (KS4_YUP_FIX)
+  * the float32 template-grid defect and its default fix (KILOSORT_NO_YUP_FIX=1 = stock)
   * dminx auto-resolution, which upstream crashes on
   * split_ccg_threshold actually reaching the comparison it names
   * the robust whitening covariance (KS4_ROBUST_COV), off by default, and a
@@ -51,20 +51,17 @@ def _ops(xs, ys, dmin, dminx):
             'settings': {'dmin': dmin, 'dminx': dminx}}
 
 
-@pytest.fixture
-def stock(monkeypatch):
-    monkeypatch.delenv('KS4_YUP_FIX', raising=False)
-
-
-def yup(mode, probe=litke512, **kw):
-    if mode is None:
-        os.environ.pop('KS4_YUP_FIX', None)
-    else:
-        os.environ['KS4_YUP_FIX'] = mode
+def yup(stock=False, probe=litke512, **kw):
+    """Template rows; stock=True sets KILOSORT_NO_YUP_FIX=1 (the unfixed grid)."""
+    old = os.environ.pop('KILOSORT_NO_YUP_FIX', None)
+    if stock:
+        os.environ['KILOSORT_NO_YUP_FIX'] = '1'
     try:
         return template_centers(probe(**kw))['yup']
     finally:
-        os.environ.pop('KS4_YUP_FIX', None)
+        os.environ.pop('KILOSORT_NO_YUP_FIX', None)
+        if old is not None:
+            os.environ['KILOSORT_NO_YUP_FIX'] = old
 
 
 # ------------------------------------------------------- the defect itself --
@@ -85,73 +82,44 @@ def test_endpoint_guard_is_below_float32_resolution():
     assert ref.size == 21 and ref[-1] == 450.0
 
 
-def test_stock_grid_leaves_the_top_row_uncovered(stock):
-    """Unfixed behaviour, locked in so a silent upstream change is visible."""
-    g = yup(None)
-    assert g.max() == 405.0
-    assert g.min() == -450.0            # the arange START is never dropped
-    assert g.size == 20
+def test_switch_restores_the_stock_grid():
+    """KILOSORT_NO_YUP_FIX=1: the unfixed grid, locked so a change is visible."""
+    g = yup(stock=True)
+    assert g.max() == 405.0 and g.min() == -450.0 and g.size == 20
+    assert np.array_equal(yup(stock=True, dmin=60), np.arange(-450.0, 421.0, 30.0))
 
 
-@pytest.mark.parametrize('mode', ['1', 'true', 'append'])
-def test_fix_covers_the_top_row(mode):
-    g = yup(mode)
-    assert g.max() == 450.0
-    assert g.size == 21
-    assert np.allclose(np.diff(g), 45.0)
+def test_litke512_dmin60_ends_on_the_top_row():
+    """Litke 512 hybrids, dmin 60: stock rows stop at 420, the fix adds 450 and
+    moves nothing else."""
+    s, g = yup(stock=True, dmin=60), yup(dmin=60)
+    assert s.max() == 420.0 and g.max() == 450.0 and g.min() == -450.0
+    assert g.size == s.size + 1 and np.array_equal(g[:-1], s)
+    assert np.allclose(np.diff(g), 30.0)
 
 
-@pytest.mark.parametrize('mode', ['', '0'])
-def test_fix_is_opt_in(mode):
-    """Empty and '0' must be indistinguishable from stock. The default ships
-    off, so anything that reads as 'unset' has to behave as unset."""
-    assert np.array_equal(yup(mode), yup(None))
+def test_519_dmin15_ends_on_the_top_row():
+    """519 array (data019), y -390..390, dmin 15: stock rows stop at 382.5."""
+    s, g = yup(stock=True, probe=litke519, dmin=15), yup(probe=litke519, dmin=15)
+    assert s.max() == 382.5 and g.max() == 390.0 and g.min() == -390.0
+    assert g.size == 105 and np.array_equal(g[:-1], s)
 
 
-# --------------------------------------------- append vs linspace, by span --
-
-def test_remedies_agree_when_the_span_divides_evenly():
-    """Litke 512: 900 um / 45 um = 20 intervals exactly. Appending the dropped
-    endpoint and re-spacing the whole grid give the same answer here, which is
-    why three windows on this array could not tell them apart."""
-    assert np.allclose(yup('1'), yup('linspace'))
-
-
-def test_append_never_moves_an_interior_position():
-    """The safety property that earns append-only its default.
-
-    On a span that does not divide evenly, append must leave every position
-    stock chose exactly where it was and only close the gap at the top.
-    """
-    s, a = yup(None, probe=litke519), yup('1', probe=litke519)
-    assert np.all(np.isin(s, a))                 # nothing stock placed moved
-    assert set(np.setdiff1d(a, s)) == {390.0}    # and nothing else was added
+def test_uneven_span_keeps_interior_and_adds_endpoint():
+    """780 um / 45 um is not whole: stock ends at 375. The fix must leave every
+    stock position where it was and add only 390 (no re-pitch)."""
+    s, g = yup(stock=True, probe=litke519), yup(probe=litke519)
+    assert s.max() == 375.0
+    assert np.array_equal(g[:-1], s)
+    assert set(np.setdiff1d(g, s)) == {390.0}
 
 
-def test_linspace_repitches_the_whole_array():
-    """The hazard, asserted rather than described.
-
-    This is not an edge fix on a 780 um span: it re-spaces every template on
-    the probe, which is what moved a 114 ADC interior unit from 0.987 to 0.729.
-    Locked so nobody promotes linspace to the default believing it equivalent.
-    """
-    s, l = yup(None, probe=litke519), yup('linspace', probe=litke519)
-    assert l.max() == 390.0                       # it does close the gap
-    interior = l[(l > s.min()) & (l < s.max())]
-    assert not np.all(np.isin(interior, s))       # ...by moving everything else
-    assert not np.isclose(np.diff(l)[0], 45.0)    # 45.00 -> 45.88 um
-
-
-def test_the_defect_is_present_at_every_dmin_and_costs_more_as_dmin_grows():
-    """dmin/2 is the width of the hole. If the gap did not scale with dmin the
-    cause would not be the grid."""
-    gaps = {}
-    for d in (45, 90):
-        gaps[d] = 450.0 - yup(None, dmin=d).max()
-    assert gaps[45] == 22.5 and gaps[90] == 45.0
-    for d in (45, 90):
-        assert yup('1', dmin=d).max() == 450.0
-
+def test_float64_probe_is_unchanged():
+    """A float64 probe already reaches ymax; nothing is appended twice."""
+    ops = litke512(dmin=60)
+    ops['xc'], ops['yc'] = ops['xc'].astype(np.float64), ops['yc'].astype(np.float64)
+    g = template_centers(ops)['yup']
+    assert g.size == 31 and g.max() == 450.0
 
 # ------------------------------------------------------------------ dminx --
 
@@ -794,3 +762,41 @@ def test_rvi_dup_window_only_removes_sub_window_intervals():
     assert swarmsplitter._rvi(st, dup=0.00025)[1] == swarmsplitter._rvi(st)[1]
     # a clean train is untouched
     assert swarmsplitter._rvi(a, dup=0.00025) == swarmsplitter._rvi(a)
+
+
+# ------------------------------------------------- same-neuron pair table --
+
+def test_same_neuron_pairs_table(tmp_path):
+    """Every candidate pair gets one row and one outcome; final ids follow the
+    renumbering apply_merges does (roots kept in order)."""
+    from kilosort import same_neuron as sn
+    info = {'cand': {'pairs': np.array([[0, 1], [0, 2], [1, 2], [3, 4]]),
+                     'dist': np.array([30., 60., 30., 60.]),
+                     'cos': np.array([.95, .9, .9, .5])},
+            'skipped': [(1, 2)], 'main': np.array([5, 6, 7, -1, 8])}
+    log = [dict(unit_a=0, unit_b=1, rule='refractory', merged=True),
+           dict(unit_a=2, unit_b=0, rule='dd_drop', merged=True)]
+    rows = sn.pairs_table(info, log, np.array([0, 0, 0, 3, 4]))
+    got = {(r['unit_a'], r['unit_b']): r for r in rows}
+    assert [got[k]['outcome'] for k in [(0, 1), (0, 2), (1, 2), (3, 4)]] == \
+        ['refractory', 'dd_drop', 'already_one_group', 'ei_cos_below']
+    assert (got[(3, 4)]['final_a'], got[(3, 4)]['final_b']) == (1, 2)
+    assert got[(1, 2)]['same_final_unit'] and not got[(3, 4)]['same_final_unit']
+    sn.write_pairs_table(tmp_path, rows)
+    lines = (tmp_path / 'same_neuron_pairs.tsv').read_text().splitlines()
+    assert lines[0].split('\t') == list(sn.PAIR_COLS) and len(lines) == 5
+
+
+def test_axonal_main_channel_override():
+    """The axonal step takes the given main channel; -1 falls back to ptp argmax."""
+    from kilosort import axonal_copies as ax
+    T = np.zeros((2, 30, 3)); T[:, 10, 0] = -10; T[:, 10, 2] = -5   # ptp argmax: channel 0
+    cp = np.array([[0., 0.], [0., 30.], [0., 60.]])
+    rng = np.random.default_rng(0)
+    t0 = np.sort(rng.choice(np.arange(100, 20000 * 600, 7), 3000, replace=False))
+    st = np.concatenate([t0, t0 + 10]); cl = np.r_[np.zeros(3000, int), np.ones(3000, int)]
+    o = np.argsort(st, kind='stable'); st, cl = st[o], cl[o]
+    r0, _, _ = ax.copy_table(st, cl, T, cp)
+    r1, _, _ = ax.copy_table(st, cl, T, cp, main=np.array([2, -1]))
+    assert len(r0) == 1 and len(r1) == 1
+    assert r0[0]['dist_um'] == 0 and r1[0]['dist_um'] == 60

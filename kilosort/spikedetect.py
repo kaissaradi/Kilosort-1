@@ -219,85 +219,25 @@ def template_centers(ops):
         yc_i = yc[shank_idx == i]
         xmin, xmax, ymin, ymax = xc_i.min(), xc_i.max(), yc_i.min(), yc_i.max()
 
-        # BUG (measured 2026-08-18, ks4-validation): the +.00001 endpoint guard
-        # is smaller than float32 resolution at these coordinates, so on a
-        # float32 probe `ymax + .00001 == ymax` and np.arange drops the final
-        # point. np.spacing(float32(450)) is 3.05e-5. The TOP electrode row then
-        # gets no universal template position at all, while the bottom row
-        # always gets one because it is the arange START -- and the nearest
-        # template to a top-row cell ends up dmin/2 away (45 um at dmin 90).
-        #
-        #   float64, dmin 90 -> 21 positions, max 450.0  (top row covered)
-        #   float32, dmin 90 -> 20 positions, max 405.0  (top row bare)
-        #
-        # This destroys cells on that row, worse as dmin grows. A six-arm dmin
-        # sweep on ratW10 lost 7 cells and ALL 7 sat on y=+450: 4 of the 8 cells
-        # there at dmin 90, 1 at dmin 75, none at dmin 45 or 60. Changing dminx
-        # does not help and neither does the clustering grid, both of which are
-        # downstream of this.
-        #
-        # The xup line below already does the robust thing -- round the count
-        # and use linspace, so this just makes y match x.
-        #
-        # DEFAULT ON since 2026-08-18, after a three-window ledger
-        # (scripts/confirm_yupfix.sh -> logs/yupconf_{mqW5,ratW5,ratW10}.json)
-        # scored it at dmin 90 against a like-for-like fixed dmin 45 control on
-        # two animals and two preps. Fewer missed GT spikes on 3/3 windows,
-        # zero cells lost on 3/3, and total splits 17 -> 8:
-        #
-        #   window   missed d45y -> d90y   lost   split    clean
-        #   mqW5      0.0085 -> 0.0073     0->0   1->1     84->84
-        #   ratW5     0.0073 -> 0.0062     0->0   8->3     63->63
-        #   ratW10    0.0056 -> 0.0048     0->0   8->4     69->68
-        #
-        # Every cell the unfixed dmin 90 lost sat on y=+450, the top row, and
-        # every one came back.
-        #
-        # DEFAULT REVERTED TO OFF the same day, on a pre-registered criterion.
-        # All three confirmation windows are Litke 512 arrays, y -450..450, span
-        # 900 -- which divides evenly by dmin/2 at both 45 and 90, so there the
-        # fix only APPENDS the dropped endpoint and disturbs nothing else. The
-        # hybrid bench (20251204A, 519 channels, y -390..390, span 780) does not
-        # divide evenly: at dmin 90 the stock grid ends at 375 and the fix
-        # instead spreads 18 points at 45.88 um, RE-PITCHING every template
-        # position on the array. Injected-unit recall under 200 ADC then went
-        # 0.627 -> 0.600 at dmin 90 -- unit 16 at 114 ADC, sitting at y -165..-75
-        # (deep interior, not an edge cell), lost real coverage 0.987 -> 0.729
-        # summed over every contributing cluster.
-        #
-        # It is not a one-way cost: on the SAME array at dmin 45 the fix helped
-        # in both bands (under 200 ADC 0.742 -> 0.756, 200+ 0.961 -> 1.000),
-        # rescuing unit 7 (0.646 -> 0.999) and unit 19 (0.741 -> 0.922). Quiet
-        # units near threshold are simply unstable to any grid re-pitch. But
-        # that is the point: on a span that does not divide evenly this is not
-        # purely an edge fix, and a blanket default across untested geometries
-        # is not earned by three windows of one geometry.
-        #
-        # Two remedies, because they are NOT the same thing on every probe:
-        #
-        #   KS4_YUP_FIX=1         append-only. Keep the stock arange spacing
-        #                         everywhere and add the dropped endpoint. On a
-        #                         span that divides evenly by dmin/2 this is
-        #                         IDENTICAL to linspace (Litke 512 dmin 90:
-        #                         both give 21 points at 45 um, -450..450). On
-        #                         a span that does not, it leaves every interior
-        #                         position exactly where stock put it and only
-        #                         closes the top gap, so it cannot re-pitch.
-        #   KS4_YUP_FIX=linspace  the re-pitching variant described above.
-        #                         Kept only to reproduce the measurements.
-        #
-        # Measure before enabling either on an untested geometry.
-        _fix = os.environ.get('KS4_YUP_FIX', '')
-        if _fix == 'linspace':
-            ny = np.round((ymax - ymin) / (dmin/2)) + 1
-            yup = np.concatenate([yup, np.linspace(ymin, ymax, int(ny))])
-        elif _fix not in ('', '0'):
-            ygrid = np.arange(ymin, ymax + .00001, dmin/2)
-            if ygrid.size == 0 or ymax - ygrid[-1] > 1e-3:
-                ygrid = np.append(ygrid, ymax)
-            yup = np.concatenate([yup, ygrid])
-        else:
-            yup = np.concatenate([yup, np.arange(ymin, ymax+.00001, dmin/2)])
+        # Top-row fix. The stock endpoint guard (+.00001) is below float32
+        # resolution at probe coordinates (np.spacing(float32(450)) = 3.05e-5),
+        # so on a float32 probe `ymax + .00001 == ymax` and arange drops the
+        # last point: the top electrode row gets no template row, while the
+        # bottom row (the arange start) always has one. Measured on our sorts:
+        # Litke 512 hybrids (y -450..450, dmin 60) rows stopped at 420; 519
+        # array data019 (y -390..390, dmin 15) at 382.5. A dmin sweep on ratW10
+        # (2026-08-18) lost 7 cells, all on y = +450, and appending the endpoint
+        # brought every one back.
+        # Remedy: keep the stock arange positions and append ymax when it is
+        # missing, so no interior position moves. Re-spacing with linspace was
+        # rejected: on a span that does not divide by dmin/2 (519 array, dmin
+        # 90) it moves every position, and injected-unit recall under 200 ADC
+        # fell 0.627 -> 0.600. KILOSORT_NO_YUP_FIX=1 restores the stock grid.
+        ygrid = np.arange(ymin, ymax + .00001, dmin/2)
+        if (not os.environ.get('KILOSORT_NO_YUP_FIX')
+                and (ygrid.size == 0 or ymax - ygrid[-1] > 1e-3)):
+            ygrid = np.append(ygrid, ymax)
+        yup = np.concatenate([yup, ygrid])
         nx = np.round((xmax - xmin) / (dminx/2)) + 1
         xup = np.concatenate([xup, np.linspace(xmin, xmax, int(nx))])
 

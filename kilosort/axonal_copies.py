@@ -239,17 +239,22 @@ def judge_pair(ta, tb, lag, fs=20000, near=True):
                 lag=(lag if copy == 1 else -lag), ev_a=ea, ev_b=eb)
 
 
-def copy_table(st, cl, T, cp, fs=20000):
+def copy_table(st, cl, T, cp, fs=20000, main=None):
     """Candidate pairs and their judgement. st, cl: spike times / clusters; T: templates
     (n_units, nt, n_chan); cp: channel positions (n_chan, 2). Returns (rows, trains, n_spikes);
     one row per candidate pair (copy, parent, lag = copy - parent, frac, partner_frac,
-    dist_um, velocity_m_s, polarity of both, evidence of both)."""
+    dist_um, velocity_m_s, polarity of both, evidence of both). main: per-unit main channel
+    (same_neuron's EI energy argmax, -1 = none); else, and for -1, the template ptp argmax."""
     st = np.asarray(st).astype(np.int64).ravel()
     cl = np.asarray(cl).astype(np.int64).ravel()
     nu = max(T.shape[0], int(cl.max()) + 1 if cl.size else 0)
     ptp = np.ptp(T, 1)
     mc = np.zeros(nu, int)
     mc[:T.shape[0]] = ptp.argmax(1)
+    if main is not None:
+        main = np.asarray(main, np.int64).ravel()
+        assert main.size == T.shape[0], 'one main channel per template'
+        mc[:T.shape[0]] = np.where(main >= 0, main, mc[:T.shape[0]])
     w = np.zeros((nu, T.shape[1]))
     w[:T.shape[0]] = T[np.arange(T.shape[0]), :, mc[:T.shape[0]]]
     mx, mn = w.max(1), w.min(1)
@@ -322,11 +327,11 @@ def resolve_chains(best):
     return root
 
 
-def copy_pairs(st, cl, T, cp, fs=20000):
+def copy_pairs(st, cl, T, cp, fs=20000, main=None):
     """The labelled pairs. Returns (table, copy_side): table = list of (copy, parent it was
     measured against, lag, copy_frac, partner_frac, velocity) sorted by copy; copy_side =
     {copy unit: root parent} (resolve_chains)."""
-    rows, _, _ = copy_table(st, cl, T, cp, fs)
+    rows, _, _ = copy_table(st, cl, T, cp, fs, main=main)
     best = {}
     for r in rows:
         if r['kind'] == 'copy' and r['frac'] >= COPY and (r['copy'] not in best or r['frac'] > best[r['copy']]['frac']):
