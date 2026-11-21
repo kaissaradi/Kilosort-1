@@ -656,6 +656,8 @@ def run(ops, bfile, st, clu, tF, Wall, device, results_dir=None):
     if disabled():
         logger.info('same-neuron merge skipped (KILOSORT_NO_SAME_NEURON_MERGE)')
         return st, clu, tF, Wall
+    from kilosort import resplit
+    clu, Wall, _ = resplit.run(ops, st, clu, tF, Wall)
     tic = time.time()
     n_units = int(Wall.shape[0])
     info = {}
