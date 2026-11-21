@@ -410,20 +410,27 @@ def template_match(X, ops, iC, iC2, weigh, device=torch.device('cuda'),
     # Storing Aa/imax/Amax from inside the compiled region was tried and is
     # slower (1.16x vs 1.25x) -- the copy_ into strided views costs more than
     # the round-trip it saves.
-    def stock_fill():
+    def _fill(body):
         for t in range(niter):
             lo, hi = nb*t, min(nb*(t+1), NT)
-            Aa, imax, Amax = _template_match_body_dispatch(
+            Aa, imax, Amax = body(
                 B[:, :, lo:hi], weigh, iC, iC2_flat, nC2, Nfilt)
             As[:, lo:hi] = Aa
             imaxs[:, lo:hi] = imax.to(torch.int32)
             Amaxs[:, lo:hi] = Amax
 
+    def eager_fill():
+        _fill(_template_match_body)
+
+    def stock_fill():
+        _fill(_template_match_body_dispatch)
+
     # Fused Triton path: same arithmetic, ~1/130 of the memory traffic, 6.9x
     # on this loop. It fills the same three buffers in one launch pair and
-    # needs no column tiling at all. try_fill validates it against stock_fill
-    # element-by-element on the first batch of every sort and returns False
-    # for the rest of the run if it does not match exactly -- see
+    # needs no column tiling at all. try_fill validates it against eager_fill
+    # element-by-element on the first batch of every sort (avoiding a ~30 s
+    # torch.compile warmup that would be discarded once Triton passes) and
+    # returns False for the rest of the run if it does not match exactly -- see
     # fused_detect.py for why that check is not optional.
     #
     # Amaxs (the neighbour max) is skipped on the fused path once the
@@ -431,7 +438,7 @@ def template_match(X, ops, iC, iC2, weigh, device=torch.device('cuda'),
     # same mask from As alone (fused_peaks.try_mask_nbr).
     need_amax = not fused_peaks.nbr_ready(As, iC2_flat, nC2, nt, nt0)
     if not fused_detect.try_fill(B, weigh, iC, iC2_flat, nC2, Nfilt,
-                                 As, imaxs, Amaxs, stock_fill,
+                                 As, imaxs, Amaxs, eager_fill,
                                  need_amax=need_amax):
         stock_fill()
 
