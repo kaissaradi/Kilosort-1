@@ -12,6 +12,7 @@ from kilosort import CCG, fused_peel, fused_peel_cond, fused_peel_store
 from kilosort import fused_peel_max, fused_conv
 from kilosort.utils import (
     get_spike_buffer_capacity,
+    grow_spike_buffer_capacity,
     group_indices_by_label,
     log_performance,
 )
@@ -211,8 +212,8 @@ def extract(ops, bfile, U, device=torch.device('cuda'), progress_bar=None,
     # size the buffer from that hint so we avoid a mid-pass 2× realloc of tF.
     if spike_capacity_hint is not None:
         spike_capacity = max(spike_capacity, int(spike_capacity_hint))
-    st = np.zeros((spike_capacity, 3), 'float64')
-    tF = torch.zeros((spike_capacity, nC, ops['settings']['n_pcs']))
+    st = np.empty((spike_capacity, 3), 'float64')
+    tF = torch.empty((spike_capacity, nC, ops['settings']['n_pcs']))
     k = 0
     prog = tqdm(
         np.arange(bfile.n_batches, dtype=np.int64),
@@ -336,22 +337,29 @@ def extract(ops, bfile, U, device=torch.device('cuda'), progress_bar=None,
                     continue
 
             if k+nsp>st.shape[0]:
-                # Double capacity: copy only the live prefix, not a full zeros_like.
-                new_cap = max(k + nsp, st.shape[0] * 2)
-                st2 = np.zeros((new_cap, st.shape[1]), dtype=st.dtype)
+                # Grow with empty tail + rate projection (avoids faulting GBs of
+                # unused zero pages and doubling past 80M spikes).
+                new_cap = grow_spike_buffer_capacity(
+                    st.shape[0], k, nsp, ibatch, n_batches)
+                st2 = np.empty((new_cap, st.shape[1]), dtype=st.dtype)
                 st2[:k] = st[:k]
                 st = st2
-                tF2 = torch.zeros((new_cap,) + tF.shape[1:], dtype=tF.dtype)
+                tF2 = torch.empty((new_cap,) + tF.shape[1:], dtype=tF.dtype)
                 tF2[:k] = tF[:k]
                 tF = tF2
 
-            # Build all three columns on-device and move them in one transfer.
+            # Sort each batch's spikes by time on GPU before storing: batch time
+            # windows [b*NT, (b+1)*NT) are disjoint, so st[:k, 0] is already
+            # globally time-sorted at the end of extract, avoiding a full-array
+            # tF = tF[isort] copy (~19 GB peak RAM + 30-60s on 80M spikes).
             col0 = (stt[:,0].double() - nt) + t_shift - nt//2 + ops['nt0min']
             col1 = stt[:,1].double()
             col2 = th_amps.squeeze(-1).double()
-            st[k:k+nsp] = torch.stack((col0, col1, col2), dim=1).cpu().numpy()
+            b_ord = torch.argsort(col0, stable=True)
+            st[k:k+nsp] = torch.stack(
+                (col0[b_ord], col1[b_ord], col2[b_ord]), dim=1).cpu().numpy()
 
-            tF[k:k+nsp]  = xfeat.transpose(0,1).cpu()
+            tF[k:k+nsp] = xfeat[:, b_ord, :].transpose(0, 1).cpu()
 
             k+= nsp
             
@@ -374,9 +382,12 @@ def extract(ops, bfile, U, device=torch.device('cuda'), progress_bar=None,
     # Batches whose peel stopped at max_peels (the last extract call's count is kept).
     ops['n_batches_max_peels'] = int((match_cache or {}).get('n_max_peels', 0))
 
-    isort = np.argsort(st[:k,0])
-    st = st[isort]
-    tF = tF[isort]
+    st = st[:k]
+    tF = tF[:k]
+    if k > 1 and not np.all(st[:-1, 0] <= st[1:, 0]):
+        isort = np.argsort(st[:, 0], kind='stable')
+        st = st[isort]
+        tF = tF[isort]
 
     return st, tF, ops
 
@@ -1269,11 +1280,12 @@ def merging_function(ops, Wall, clu, st, tF, r_thresh=0.5, mode='ccg', check_dt=
     else:
         is_ref = None
 
-    sorted_idx = np.argsort(st[:,0])
-    st = np.take_along_axis(st, sorted_idx[..., np.newaxis], axis=0)
-    clu2 = clu2[sorted_idx]
-    tensor_idx = torch.from_numpy(sorted_idx)
-    tF = tF[tensor_idx]
+    if st.shape[0] > 1 and not np.all(st[:-1, 0] <= st[1:, 0]):
+        sorted_idx = np.argsort(st[:, 0], kind='stable')
+        st = np.take_along_axis(st, sorted_idx[..., np.newaxis], axis=0)
+        clu2 = clu2[sorted_idx]
+        tensor_idx = torch.from_numpy(sorted_idx)
+        tF = tF[tensor_idx]
 
     return Ww.cpu(), clu2, is_ref, st, tF
 

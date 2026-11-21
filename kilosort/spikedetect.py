@@ -16,6 +16,7 @@ from kilosort import fused_detect, fused_peaks, fused_conv
 from kilosort.utils import (
     get_clip_buffer_capacity,
     get_spike_buffer_capacity,
+    grow_spike_buffer_capacity,
     template_path,
     log_performance,
 )
@@ -560,8 +561,8 @@ def run(ops, bfile, device=torch.device('cuda'), progress_bar=None,
     weigh = weigh / (weigh**2).sum(1).unsqueeze(1)**.5
 
     spike_capacity = get_spike_buffer_capacity(bfile.n_batches)
-    st = np.zeros((spike_capacity, 6), 'float64')
-    tF = np.zeros((spike_capacity, nC, ops['settings']['n_pcs']), 'float32')
+    st = np.empty((spike_capacity, 6), 'float64')
+    tF = np.empty((spike_capacity, nC, ops['settings']['n_pcs']), 'float32')
 
     k = 0
     nt = ops['nt']
@@ -603,11 +604,12 @@ def run(ops, bfile, device=torch.device('cuda'), progress_bar=None,
             yct = yweighted(yc, iC, adist, xy, device=device, yc_t=yc_t)
 
             if k+nsp>st.shape[0]:
-                new_cap = max(k + nsp, st.shape[0] * 2)
-                st2 = np.zeros((new_cap, st.shape[1]), dtype=st.dtype)
+                new_cap = grow_spike_buffer_capacity(
+                    st.shape[0], k, nsp, ibatch, bfile.n_batches)
+                st2 = np.empty((new_cap, st.shape[1]), dtype=st.dtype)
                 st2[:k] = st[:k]
                 st = st2
-                tF2 = np.zeros((new_cap,) + tF.shape[1:], dtype=tF.dtype)
+                tF2 = np.empty((new_cap,) + tF.shape[1:], dtype=tF.dtype)
                 tF2[:k] = tF[:k]
                 tF = tF2
 

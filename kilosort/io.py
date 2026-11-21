@@ -525,9 +525,18 @@ def save_to_phy(st, clu, tF, Wall, probe, ops, imin, results_dir=None,
     # make_pc_features plus a multi-GB write whose only consumer is `rm`.
     # Default stays True so stock Kilosort behaviour is unchanged.
     if save_pc_features:
-        # This will momentarily copy tF which is pretty large, but it's on CPU
-        # so the extra memory hopefully won't be an issue.
-        tF = tF[kept_spikes]
+        # Avoid allocating a full second copy of tF (~19 GB on 80M spikes) when
+        # all spikes are kept; compact in-place in chunks when a subset is
+        # dropped and save_extra_vars did not need tF preserved (already saved).
+        if not np.all(kept_spikes):
+            keep_idx = np.flatnonzero(kept_spikes)
+            n_keep = int(keep_idx.size)
+            chunk = 1_000_000
+            for s0 in range(0, n_keep, chunk):
+                s1 = min(s0 + chunk, n_keep)
+                src = torch.from_numpy(keep_idx[s0:s1])
+                tF[s0:s1] = tF[src]
+            tF = tF[:n_keep]
         pc_features, pc_feature_ind = make_pc_features(
             ops, spike_templates, spike_clusters, tF
             )

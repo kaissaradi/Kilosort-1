@@ -38,6 +38,30 @@ def get_spike_buffer_capacity(n_batches):
     return min(10**6, max(10**4, 10**4 * n_batches))
 
 
+def grow_spike_buffer_capacity(cur_cap, k, nsp, ibatch, n_batches):
+    """Rate-predicted spike buffer growth for 80M+ spike scalability.
+
+    Doubling from 1M to 128M on an 80M-spike recording triggers 7 full-buffer
+    copies and overshoots by ~48M rows (~11.5 GB wasted for tF). Once a small
+    prefix of batches has been processed, project the final spike count with a
+    15% safety margin so huge recordings grow in 1-2 allocations instead of 7,
+    and cap growth above 4M rows at 1.5x when the projection is smaller.
+    """
+    need = k + nsp
+    if cur_cap >= 4_000_000:
+        default_cap = max(need, cur_cap + cur_cap // 2)
+    else:
+        default_cap = max(need, cur_cap * 2)
+    if ibatch >= 20 and n_batches > ibatch + 1 and need > 0:
+        est = int(1.15 * need * (n_batches / float(ibatch + 1)))
+        # Only jump ahead when the estimate fits within a reasonable bound
+        # (protects against a bursty early prefix over-allocating wildly).
+        est = min(est, max(default_cap, cur_cap * 8))
+        if est > default_cap:
+            return est
+    return default_cap
+
+
 def get_clip_buffer_capacity(n_batches, nskip=25):
     """Return initial snippet-buffer size for wPCA/wTEMP extraction.
 
