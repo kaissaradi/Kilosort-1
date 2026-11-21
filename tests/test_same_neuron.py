@@ -275,6 +275,40 @@ def test_switch_skips_the_step(scene, monkeypatch):
     assert 'same_neuron_merge' not in ops
 
 
+def test_borderline_dip_bridges_min_exp_cliff(monkeypatch):
+    # Construct two trains with exp ~ 11.0 and obs = 3 (ratio ~ 0.27, p ~ 0.005):
+    # misses strict DIP_RATIO=0.25 & DIP_P=1e-3, so borderline rule verifies via sep().
+    fs = 30000.0
+    # 220 pairs in 10..30 ms flank -> exp = 220 * (31 / 600) = 11.37
+    base = np.arange(1, 221, dtype=np.int64) * int(0.1 * fs)
+    ta = np.sort(base)
+    tb = np.sort(np.concatenate([
+        base + int(0.015 * fs),        # 220 flank pairs at 15 ms -> exp ~ 11.37
+        base[:3] + int(0.001 * fs),    # 3 refractory pairs at 1.0 ms -> obs = 3
+    ]))
+    # Non-separable + high EI cos & matching norm -> merges via borderline_dip_same
+    ok, rule, stats = sn.decide(ta, tb, fs, offset=0, sep=lambda: False,
+                                ei_cos=0.96, ei_norm_ratio=0.95)
+    assert ok and rule == 'borderline_dip_same', (ok, rule, stats)
+    # Separable -> rejected
+    ok2, rule2, _ = sn.decide(ta, tb, fs, offset=0, sep=lambda: True,
+                              ei_cos=0.96, ei_norm_ratio=0.95)
+    assert (not ok2) and rule2 == 'borderline_dip_separable'
+    # Amplitude mismatch (norm_ratio=0.50) -> rejected without merging
+    ok3, rule3, _ = sn.decide(ta, tb, fs, offset=0, sep=lambda: False,
+                              ei_cos=0.96, ei_norm_ratio=0.50)
+    assert (not ok3) and rule3 == 'no_dip'
+    # Low EI cos (0.86 < 0.90) -> rejected
+    ok4, rule4, _ = sn.decide(ta, tb, fs, offset=0, sep=lambda: False,
+                              ei_cos=0.86, ei_norm_ratio=0.95)
+    assert (not ok4) and rule4 == 'no_dip'
+    # Switch disables it
+    monkeypatch.setenv('KILOSORT_NO_BORDERLINE_DIP', '1')
+    ok5, rule5, _ = sn.decide(ta, tb, fs, offset=0, sep=lambda: False,
+                              ei_cos=0.96, ei_norm_ratio=0.95)
+    assert (not ok5) and rule5 == 'no_dip'
+
+
 # ---------------------------------------------------------------- axonal copies
 
 def _brute_copy_table(st, cl, T, cp):

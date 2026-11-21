@@ -81,6 +81,13 @@ FLANK_MS = (10.0, 30.0)
 MIN_EXP = 10.0          # expected refractory pairs needed for the dip rule
 DIP_RATIO = 0.25
 DIP_P = 1e-3
+# Borderline dip (e.g. obs=3/10.02 from a 1-sample lag split with slight
+# contamination): bridge the exp=MIN_EXP cliff by verifying on lag-aligned
+# waveforms via `sep()` plus tight EI similarity & amplitude agreement.
+BORDER_DIP_RATIO = 0.35
+BORDER_DIP_P = 0.02
+BORDER_EI_COS = 0.90
+BORDER_NORM_RATIO = 0.70
 DD_FRAC = 0.5
 REST_MS = 0.75          # double detection: b's other spikes are tested from here to REF_MS
 NO_EXCESS = 0.5         # "no excess": observed <= NO_EXCESS x expected
@@ -176,10 +183,11 @@ def no_excess(obs, exp):
     return obs <= max(1.0, NO_EXCESS * exp)
 
 
-def decide(ta, tb, fs, offset=0, sep=None):
+def decide(ta, tb, fs, offset=0, sep=None, ei_cos=None, ei_norm_ratio=None):
     """Is the pair one neuron? ta: the bigger train, tb: the smaller (sorted int64,
     raw times). offset: b's spike times minus a's for one event (from the EIs).
-    sep: callable returning True/False/None (separable) for the low-power rule.
+    sep: callable returning True/False/None (separable) for the low-power /
+    borderline-dip waveform test.
 
     Returns (merge, rule, stats). rule 'dd_drop': b's spikes within +-SHADOW_MS of a's
     are a's spikes detected twice, but b's other spikes are not refractory with a:
@@ -210,7 +218,19 @@ def decide(ta, tb, fs, offset=0, sep=None):
         p = float(poisson.cdf(obs, exp))
         st['p'] = p
         ok = obs <= DIP_RATIO * exp and p <= DIP_P
-        return bool(ok), 'dip' if ok else 'no_dip', st
+        if ok:
+            return True, 'dip', st
+        if (not os.environ.get('KILOSORT_NO_BORDERLINE_DIP')
+                and obs <= BORDER_DIP_RATIO * exp
+                and p <= BORDER_DIP_P
+                and (ei_cos is None or ei_cos >= BORDER_EI_COS)
+                and (ei_norm_ratio is None or ei_norm_ratio >= BORDER_NORM_RATIO)):
+            s = sep() if sep is not None else None
+            st['separable'] = s
+            if s is None:
+                return False, 'borderline_dip_undecided', st
+            return (not s), ('borderline_dip_same' if not s else 'borderline_dip_separable'), st
+        return False, 'no_dip', st
     if not no_excess(obs, exp):
         return False, 'low_power_excess', st
     s = sep() if sep is not None else None
@@ -409,6 +429,7 @@ def find_merges(ops, bfile, st, clu, n_units, device, E=None, cnt=None, shift=No
         i, j = int(pairs[k, 0]), int(pairs[k, 1])
         return i, j, int(lag[k]) - int(shift[j]) + int(shift[i])
 
+    ei_norm = E.pow(2).sum((1, 2)).sqrt().cpu().numpy()
     order = np.argsort(-cos, kind='stable')
     # The waveform test needs clips from the data: collect every pair that needs it
     # on the initial trains and read the batches once.
@@ -416,8 +437,10 @@ def find_merges(ops, bfile, st, clu, n_units, device, E=None, cnt=None, shift=No
     for k in order:
         i, j, o_ij = pair_offset(k)
         a, b, o_ab = (i, j, o_ij) if n_sp[i] >= n_sp[j] else (j, i, -o_ij)
-        _, r0, _ = decide(train(a), train(b), fs, offset=o_ab)
-        if r0 == 'low_power_undecided':
+        nr = float(min(ei_norm[i], ei_norm[j]) / max(ei_norm[i], ei_norm[j], 1e-12))
+        _, r0, _ = decide(train(a), train(b), fs, offset=o_ab,
+                          ei_cos=float(cos[k]), ei_norm_ratio=nr)
+        if r0 in ('low_power_undecided', 'borderline_dip_undecided'):
             need.append((a, b, o_ab))
     tic = time.time()
     sep_cache = _separable_many(ops, bfile, E, need, sep_rows, t_all, ib_all, device)
@@ -470,8 +493,10 @@ def find_merges(ops, bfile, st, clu, n_units, device, E=None, cnt=None, shift=No
                     okey2 = (a2, b2)
                     if key2 in sep_cache or okey2 in miss_cache or okey2 in seen:
                         continue
-                    _, r2, _ = decide(group_train(A2), group_train(B2), fs, offset=O_ab2)
-                    if r2 == 'low_power_undecided':
+                    nr2 = float(min(ei_norm[i2], ei_norm[j2]) / max(ei_norm[i2], ei_norm[j2], 1e-12))
+                    _, r2, _ = decide(group_train(A2), group_train(B2), fs, offset=O_ab2,
+                                      ei_cos=float(cos[k2]), ei_norm_ratio=nr2)
+                    if r2 in ('low_power_undecided', 'borderline_dip_undecided'):
                         seen.add(okey2)
                         batch_reqs.append((a2, b2, o2))
                 miss_cache.update(_separable_many(
@@ -479,7 +504,9 @@ def find_merges(ops, bfile, st, clu, n_units, device, E=None, cnt=None, shift=No
                     ordered_key=True))
             return miss_cache[okey]
 
-        ok, rule, stats = decide(group_train(A), group_train(B), fs, offset=O_ab, sep=sep)
+        nr = float(min(ei_norm[i], ei_norm[j]) / max(ei_norm[i], ei_norm[j], 1e-12))
+        ok, rule, stats = decide(group_train(A), group_train(B), fs, offset=O_ab, sep=sep,
+                                 ei_cos=float(cos[k]), ei_norm_ratio=nr)
         stats.update(a=int(A), b=int(B), unit_a=int(a_u), unit_b=int(b_u),
                      ei_cos=round(float(cos[k]), 4), rule=rule, merged=bool(ok))
         log.append(stats)
