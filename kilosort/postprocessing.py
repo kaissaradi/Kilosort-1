@@ -138,7 +138,11 @@ def make_pc_features(ops, spike_templates, spike_clusters, tF):
     # the full n_spikes vector ~1000 times. get_data_cpu already skips the cast
     # when handed a long tensor, so this is the same values by construction.
     # Measured at ~39% of make_pc_features, ~1% of a production sort.
-    spike_templates_t = torch.as_tensor(spike_templates).long()
+    spike_templates_np = np.asarray(spike_templates, dtype=np.int64)
+    spike_templates_t = torch.as_tensor(spike_templates_np, dtype=torch.long)
+    # Pre-group spike indices by template once so get_data_cpu does not scan
+    # the entire spike vector (up to 80M+ spikes) once per cluster.
+    tmpl_groups = group_indices_by_label(spike_templates_np)
     # Size feature_ind by max label + 1 so gapped ids (0,2,5) do not IndexError.
     # Contiguous 0..K-1 (normal export path) → shape (K, n_chans) as before.
     if groups:
@@ -153,15 +157,23 @@ def make_pc_features(ops, spike_templates, spike_clusters, tF):
             # Negative / out-of-range labels: skip rather than crash Phy export.
             continue
         # Get templates associated with cluster (often just 1)
-        iunq = np.unique(spike_templates[idxs]).astype(int)
+        iunq = np.unique(spike_templates_np[idxs])
         # Boolean mask over templates (not spikes) for get_data_cpu
         ix = torch.zeros(n_templates, dtype=torch.bool)
         ix[iunq] = True
+        parts = [tmpl_groups[int(t)] for t in iunq if int(t) in tmpl_groups]
+        if not parts:
+            continue
+        if len(parts) == 1:
+            igood_arr = parts[0]
+        else:
+            igood_arr = np.sort(np.concatenate(parts))
         # Get PC features for all spikes detected with those templates (Xd),
         # and the indices in tF where those spikes occur (igood).
         Xd, igood, ichan = get_data_cpu(
             ops, xy, iC, spike_templates_t, tF, None, None,
-            dmin=ops['dmin'], dminx=ops['dminx'], ix=ix, merge_dim=False
+            dmin=ops['dmin'], dminx=ops['dminx'], ix=ix, merge_dim=False,
+            igood=torch.as_tensor(igood_arr, dtype=torch.long),
             )
         # Cluster with no matching templates/channels: skip rather than crash
         # Phy export on edge-case remaps.

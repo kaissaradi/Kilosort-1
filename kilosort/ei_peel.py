@@ -102,8 +102,14 @@ def unit_eis(ops, bfile, st, clu, n_units, mode, device=torch.device('cuda'), se
     S2 = torch.zeros((n_units, n_chan), device=device)
     cnt = torch.zeros(n_units, device=device)
     tw = torch.arange(-(nt // 2) - S, nt // 2 + 1 + S, device=device)
-    for b in np.unique(ib[idx]):
-        sel_all = idx[ib[idx] == b]
+    ib_idx = ib[idx]
+    b_ord = np.argsort(ib_idx, kind='stable')
+    ib_sorted = ib_idx[b_ord]
+    idx_sorted = idx[b_ord]
+    uniq_b, b_starts = np.unique(ib_sorted, return_index=True)
+    b_ends = np.r_[b_starts[1:], idx_sorted.size]
+    for b, s0, s1 in zip(uniq_b, b_starts, b_ends):
+        sel_all = idx_sorted[s0:s1]
         X = bfile.padded_batch_to_torch(int(b), ops)
         for k0 in range(0, sel_all.size, 1000):
             sel = sel_all[k0:k0 + 1000]

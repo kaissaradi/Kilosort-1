@@ -59,6 +59,7 @@ import time
 
 import numpy as np
 import torch
+from numba import njit
 from scipy.stats import poisson
 
 from kilosort import ei_peel
@@ -126,6 +127,34 @@ def near(ta, tb, w):
     return np.minimum(d1, d2) < w
 
 
+@njit(cache=True, nogil=True)
+def _refractory_counts_nb(ta, tb, sh, rh, fl, fh):
+    """Exact two-pointer cross-pair counts in [sh, rh] and (fl, fh] (ta, tb sorted int64)."""
+    na = ta.size
+    nb = tb.size
+    lo = 0
+    hi = 0
+    obs = 0
+    flank = 0
+    for i in range(na):
+        a = ta[i]
+        a_lo = a - fh
+        a_hi = a + fh
+        while lo < nb and tb[lo] < a_lo:
+            lo += 1
+        while hi < nb and tb[hi] <= a_hi:
+            hi += 1
+        for j in range(lo, hi):
+            d = tb[j] - a
+            if d < 0:
+                d = -d
+            if sh <= d <= rh:
+                obs += 1
+            if fl < d <= fh:
+                flank += 1
+    return obs, flank
+
+
 def refractory_counts(ta, tb, fs, lo_ms=SHADOW_MS):
     """(observed, expected) cross pairs at lo_ms <= |dt| <= REF_MS.
 
@@ -135,10 +164,10 @@ def refractory_counts(ta, tb, fs, lo_ms=SHADOW_MS):
     """
     sh, rh = _samples(lo_ms, fs), _samples(REF_MS, fs)
     fl, fh = _samples(FLANK_MS[0], fs), _samples(FLANK_MS[1], fs)
-    ad = np.abs(pair_diffs(ta, tb, fh))
-    obs = int(((ad >= sh) & (ad <= rh)).sum())
-    flank = int(((ad > fl) & (ad <= fh)).sum())
-    return obs, flank * (rh - sh + 1) / (fh - fl)
+    ta64 = np.ascontiguousarray(ta, dtype=np.int64)
+    tb64 = np.ascontiguousarray(tb, dtype=np.int64)
+    obs, flank = _refractory_counts_nb(ta64, tb64, sh, rh, fl, fh)
+    return int(obs), flank * (rh - sh + 1) / (fh - fl)
 
 
 def no_excess(obs, exp):
@@ -252,21 +281,30 @@ def _clips(ops, bfile, times, chans, device):
     NTpad = int(bfile.NT) + 2 * int(bfile.nt)
     tw = torch.arange(-(nt // 2), nt // 2 + 1, device=device)
     reqs = []
-    for t, c in zip(times, chans):
+    by_batch = {}
+    for k, (t, c) in enumerate(zip(times, chans)):
         fake = np.zeros((t.size, 1))
         fake[:, 0] = t
         ib, xy1 = ei_peel._batch_positions(ops, bfile, fake, 'peel')
         ok = (xy1 - nt // 2 >= 0) & (xy1 + nt // 2 < NTpad)
-        reqs.append((ib[ok], xy1[ok], torch.as_tensor(np.asarray(c), device=device)))
+        ib_ok = ib[ok]
+        xy1_ok = xy1[ok]
+        c_t = torch.as_tensor(np.asarray(c), device=device)
+        reqs.append((ib_ok, xy1_ok, c_t))
+        if ib_ok.size:
+            b_ord = np.argsort(ib_ok, kind='stable')
+            ib_s = ib_ok[b_ord]
+            xy_s = xy1_ok[b_ord]
+            ub, starts = np.unique(ib_s, return_index=True)
+            ends = np.r_[starts[1:], xy_s.size]
+            for b, s0, s1 in zip(ub, starts, ends):
+                by_batch.setdefault(int(b), []).append((k, xy_s[s0:s1], c_t))
     out = [[] for _ in reqs]
-    allb = np.unique(np.concatenate([r[0] for r in reqs])) if reqs else []
-    for b in allb:
+    for b in sorted(by_batch.keys()):
         X = bfile.padded_batch_to_torch(int(b), ops)
-        for k, (ib, xy1, c) in enumerate(reqs):
-            sel = xy1[ib == b]
-            if sel.size:
-                t = torch.as_tensor(sel, device=device)
-                out[k].append(X[c][:, t.unsqueeze(1) + tw].permute(1, 0, 2).cpu().numpy())
+        for k, sel, c_t in by_batch[b]:
+            t = torch.as_tensor(sel, device=device)
+            out[k].append(X[c_t][:, t.unsqueeze(1) + tw].permute(1, 0, 2).cpu().numpy())
     C = [len(r[2]) for r in reqs]
     return [np.concatenate(o) if o else np.zeros((0, C[k], nt), np.float32) for k, o in enumerate(out)]
 
@@ -372,19 +410,22 @@ def find_merges(ops, bfile, st, clu, n_units, device, E=None, cnt=None, shift=No
         return i, j, int(lag[k]) - int(shift[j]) + int(shift[i])
 
     order = np.argsort(-cos, kind='stable')
-    # The waveform test needs clips from the data: collect every pair that may need it and
-    # read the batches once (from the EI batch subset).
+    # The waveform test needs clips from the data: collect every pair that needs it
+    # on the initial trains and read the batches once.
     need = []
     for k in order:
         i, j, o_ij = pair_offset(k)
         a, b, o_ab = (i, j, o_ij) if n_sp[i] >= n_sp[j] else (j, i, -o_ij)
-        if decide(train(a), train(b), fs, offset=o_ab)[1] == 'low_power_undecided':
+        _, r0, _ = decide(train(a), train(b), fs, offset=o_ab)
+        if r0 == 'low_power_undecided':
             need.append((a, b, o_ab))
     tic = time.time()
     sep_cache = _separable_many(ops, bfile, E, need, sep_rows, t_all, ib_all, device)
     logger.info(f'same-neuron waveform test: {len(need)} low-power pairs ({time.time() - tic:.1f}s)')
+    miss_cache = {}
+    sh = _samples(SHADOW_MS, fs)
     log = []
-    for k in order:
+    for pos_idx, k in enumerate(order):
         i, j, o_ij = pair_offset(k)
         ri, rj = root[i], root[j]
         if ri == rj:
@@ -400,12 +441,43 @@ def find_merges(ops, bfile, st, clu, n_units, device, E=None, cnt=None, shift=No
         a_u, b_u = (i, j) if A == ri else (j, i)
         o_u = o_ij if a_u == i else -o_ij          # b_u's spike times minus a_u's
 
-        def sep(a_u=a_u, b_u=b_u, o_u=o_u):
+        def sep(a_u=a_u, b_u=b_u, o_u=o_u, pos_idx=pos_idx):
             key = (min(a_u, b_u), max(a_u, b_u))
-            if key not in sep_cache:
-                sep_cache.update(_separable_many(ops, bfile, E, [(a_u, b_u, o_u)], sep_rows,
-                                                 t_all, ib_all, device))
-            return sep_cache[key]
+            if key in sep_cache:
+                return sep_cache[key]
+            okey = (a_u, b_u)
+            if okey not in miss_cache:
+                # Batch-fetch this miss together with remaining uncached low-power
+                # candidates in one pass over the binary (keyed by ordered (a, b)
+                # so output is strictly identical even if group sizes later swap).
+                batch_reqs = [(a_u, b_u, o_u)]
+                seen = {okey}
+                for k2 in order[pos_idx + 1:]:
+                    i2, j2, o_ij2 = pair_offset(k2)
+                    ri2, rj2 = root[i2], root[j2]
+                    if ri2 == rj2:
+                        continue
+                    O2 = off[i2] + o_ij2 - off[j2]
+                    if abs(O2) >= sh:
+                        continue
+                    if group_n[ri2] >= group_n[rj2]:
+                        A2, B2, O_ab2 = ri2, rj2, O2
+                    else:
+                        A2, B2, O_ab2 = rj2, ri2, -O2
+                    a2, b2 = (i2, j2) if A2 == ri2 else (j2, i2)
+                    o2 = o_ij2 if a2 == i2 else -o_ij2
+                    key2 = (min(a2, b2), max(a2, b2))
+                    okey2 = (a2, b2)
+                    if key2 in sep_cache or okey2 in miss_cache or okey2 in seen:
+                        continue
+                    _, r2, _ = decide(group_train(A2), group_train(B2), fs, offset=O_ab2)
+                    if r2 == 'low_power_undecided':
+                        seen.add(okey2)
+                        batch_reqs.append((a2, b2, o2))
+                miss_cache.update(_separable_many(
+                    ops, bfile, E, batch_reqs, sep_rows, t_all, ib_all, device,
+                    ordered_key=True))
+            return miss_cache[okey]
 
         ok, rule, stats = decide(group_train(A), group_train(B), fs, offset=O_ab, sep=sep)
         stats.update(a=int(A), b=int(B), unit_a=int(a_u), unit_b=int(b_u),
@@ -431,9 +503,9 @@ def find_merges(ops, bfile, st, clu, n_units, device, E=None, cnt=None, shift=No
     return target, off, dropped, log
 
 
-def _separable_many(ops, bfile, E, reqs, rows_of, t_all, ib_all, device):
+def _separable_many(ops, bfile, E, reqs, rows_of, t_all, ib_all, device, ordered_key=False):
     """Held-out separability of the waveforms of each (a, b, offset b - a) in reqs.
-    Returns {(min, max): True / False / None (too few spikes)}. One pass over the
+    Returns {(min, max) or (a, b): True / False / None (too few spikes)}. One pass over the
     batches; a's spikes come from the batches that hold b's (b is the small unit)."""
     if not reqs:
         return {}
@@ -450,12 +522,13 @@ def _separable_many(ops, bfile, E, reqs, rows_of, t_all, ib_all, device):
     X = _clips(ops, bfile, times, chans, device)
     out = {}
     for k, (a, b, o) in enumerate(reqs):
+        key = (a, b) if ordered_key else (min(a, b), max(a, b))
         Xa, Xb = X[2 * k], X[2 * k + 1]
         if min(len(Xa), len(Xb)) == 0:
-            out[(min(a, b), max(a, b))] = None
+            out[key] = None
             continue
         labels = np.r_[-np.ones(len(Xa)), np.ones(len(Xb))]
-        out[(min(a, b), max(a, b))] = separable(_features(Xa, Xb), labels)
+        out[key] = separable(_features(Xa, Xb), labels)
     return out
 
 
@@ -514,42 +587,65 @@ def apply_merges(ops, st, clu, tF, Wall, target, off, shadow, dropped=None):
     n_drop = int(dropped.sum()) if dropped is not None else 0
     if moved.size == 0 and n_drop == 0:
         return st, clu.astype('int32'), tF, Wall, 0
-    if n_drop:
-        kk = np.flatnonzero(~dropped)
-        st, clu = st[kk], clu[kk]
-        tF = tF[torch.as_tensor(kk, device=tF.device)]
-    st = st.copy()
-    W = ops['wPCA'].contiguous()
-    for u in moved:
-        idx = np.flatnonzero(clu == u)
-        dt = int(off[u])
-        if dt != 0 and idx.size:
-            scratch = Wall[u:u + 1].clone()
-            tF, _ = roll_features(W, tF, scratch, torch.as_tensor(idx), 0, dt)
-            st[idx, 0] -= dt
-        clu[idx] = target[u]
-    by_time = np.argsort(st[:, 0], kind='stable')
-    st, clu = st[by_time], clu[by_time]
-    tF = tF[torch.as_tensor(by_time, device=tF.device)]
+    # Compose dropped, time-sort, and duplicate-removal masks on lightweight 1D/2D
+    # arrays so the large tF tensor (up to ~20 GB on 80M spikes) is gathered ONCE
+    # instead of three times.
+    orig = np.flatnonzero(~dropped) if n_drop else np.arange(clu.size, dtype=np.int64)
+    st_live = st[orig].copy()
+    clu_old = clu[orig]
+    clu_live = clu_old.copy()
+    if moved.size:
+        is_moved = np.zeros(n_units, bool)
+        is_moved[moved] = True
+        m_rows = np.flatnonzero(is_moved[clu_old])
+        if m_rows.size:
+            dts = off[clu_old[m_rows]]
+            st_live[m_rows, 0] -= dts
+            clu_live[m_rows] = target[clu_old[m_rows]]
+    by_time = np.argsort(st_live[:, 0], kind='stable')
+    st_live = st_live[by_time]
+    clu_live = clu_live[by_time]
+    clu_old = clu_old[by_time]
+    orig = orig[by_time]
     merged = np.zeros(n_units, bool)
     merged[target[moved]] = True
-    rows = np.flatnonzero(merged[clu])
-    keep = np.ones(clu.size, bool)
+    rows = np.flatnonzero(merged[clu_live])
+    keep = np.ones(clu_live.size, bool)
     if rows.size:
-        _, _, k = remove_duplicates(np.asarray(st[rows, 0]).astype(np.int64),
-                                    clu[rows].astype(np.int32), shadow)
+        _, _, k = remove_duplicates(np.asarray(st_live[rows, 0]).astype(np.int64),
+                                    clu_live[rows].astype(np.int32), shadow)
         keep[rows[~k]] = False
-    n_dup = int((~keep).sum()) + n_drop
-    if n_dup:
+    n_rem = int((~keep).sum())
+    n_dup = n_rem + n_drop
+    if n_rem:
         kk = np.flatnonzero(keep)
-        st, clu = st[kk], clu[kk]
-        tF = tF[torch.as_tensor(kk, device=tF.device)]
+        st_live = st_live[kk]
+        clu_live = clu_live[kk]
+        clu_old = clu_old[kk]
+        orig = orig[kk]
+    # Single copy/gather of tF, then roll features only for surviving shifted spikes.
+    tF = tF[torch.as_tensor(orig, device=tF.device)]
+    shifted_units = [int(u) for u in moved if int(off[u]) != 0]
+    if shifted_units:
+        W = ops['wPCA'].contiguous()
+        is_sh = np.zeros(n_units, bool)
+        is_sh[shifted_units] = True
+        s_rows = np.flatnonzero(is_sh[clu_old])
+        if s_rows.size:
+            s_ord = np.argsort(clu_old[s_rows], kind='stable')
+            s_rows = s_rows[s_ord]
+            su, starts = np.unique(clu_old[s_rows], return_index=True)
+            ends = np.r_[starts[1:], s_rows.size]
+            for u, s0, s1 in zip(su, starts, ends):
+                idx = s_rows[s0:s1]
+                scratch = Wall[u:u + 1].clone()
+                tF, _ = roll_features(W, tF, scratch, torch.as_tensor(idx), 0, int(off[u]))
     gone = np.zeros(n_units, bool)
     gone[moved] = True
     remap = np.cumsum(~gone) - 1
-    clu = remap[clu].astype('int32')
+    clu_out = remap[clu_live].astype('int32')
     Wall = Wall[torch.as_tensor(~gone, device=Wall.device)]
-    return st, clu, tF, Wall, n_dup
+    return st_live, clu_out, tF, Wall, n_dup
 
 
 def run(ops, bfile, st, clu, tF, Wall, device, results_dir=None):

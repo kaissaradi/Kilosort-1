@@ -12,7 +12,7 @@ from tqdm import trange
 # on every process (llvmlite ffi 0.751 s + deduplicate 0.195 s in a cProfile of
 # one sort). Caching persists the compiled artifact instead of rebuilding it
 # per run. Semantics are unchanged -- same function, same target, same result.
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def compute_CCG(st1, st2, tbin = 1/1000, nbins = 500,
                 assume_sorted=False):
 

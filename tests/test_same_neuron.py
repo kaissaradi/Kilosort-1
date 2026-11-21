@@ -489,3 +489,51 @@ def test_export_with_axonal_switch_writes_what_head_wrote(tmp_path, monkeypatch,
     for f in f0:
         if f != 'params.py':
             assert (d0 / f).read_bytes() == (d1 / f).read_bytes(), f
+
+
+def test_refractory_counts_nb_matches_pair_diffs():
+    rng = np.random.default_rng(77)
+    fs = 20000.0
+    sh = sn._samples(sn.SHADOW_MS, fs)
+    rh = sn._samples(sn.REF_MS, fs)
+    fl = sn._samples(sn.FLANK_MS[0], fs)
+    fh = sn._samples(sn.FLANK_MS[1], fs)
+    cases = [
+        (np.array([], np.int64), np.array([100, 200], np.int64)),
+        (np.array([100, 200], np.int64), np.array([], np.int64)),
+        # Exact boundary hits and duplicate timestamps
+        (np.array([1000, 1000, 2000], np.int64),
+         np.array([1000 - fh, 1000 - fl, 1000 - rh, 1000 - sh, 1000,
+                   1000 + sh, 1000 + rh, 1000 + fl, 1000 + fh, 2000 + sh - 1], np.int64)),
+        (np.sort(rng.integers(0, 200000, size=600, dtype=np.int64)),
+         np.sort(rng.integers(0, 200000, size=450, dtype=np.int64))),
+    ]
+    for ta, tb in cases:
+        obs, exp = sn.refractory_counts(ta, tb, fs)
+        ad = np.abs(sn.pair_diffs(ta, tb, fh))
+        ref_obs = int(((ad >= sh) & (ad <= rh)).sum())
+        ref_flank = int(((ad > fl) & (ad <= fh)).sum())
+        ref_exp = ref_flank * (rh - sh + 1) / (fh - fl)
+        assert obs == ref_obs
+        assert exp == pytest.approx(ref_exp)
+
+
+def test_apply_merges_single_copy_preserves_caller_tF():
+    rng = np.random.default_rng(99)
+    st = np.zeros((8, 3))
+    st[:, 0] = [100, 102, 250, 300, 500, 503, 700, 900]
+    clu = np.array([0, 1, 2, 0, 1, 0, 1, 2], np.int32)
+    tF = torch.from_numpy(rng.standard_normal((8, 2, 6)).astype(np.float32))
+    tF_orig = tF.clone()
+    Wall = torch.zeros((3, 2, 6))
+    ops = dict(wPCA=torch.eye(6, 61))
+    target = np.array([0, 0, 2])
+    off = np.array([0, 2, 0])
+    dropped = np.array([False, False, True, False, False, False, False, False])
+    st2, clu2, tF2, Wall2, n_dup = sn.apply_merges(
+        ops, st, clu, tF, Wall, target, off, 10, dropped=dropped)
+    assert torch.equal(tF, tF_orig)
+    assert n_dup == 3
+    assert st2[:, 0].tolist() == [100, 300, 498, 698, 900]
+    assert clu2.tolist() == [0, 0, 0, 0, 1]
+    assert tF2.shape[0] == 5 and Wall2.shape[0] == 2
