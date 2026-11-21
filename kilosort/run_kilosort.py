@@ -334,16 +334,19 @@ def _sort(filename, results_dir, probe, settings, data_dtype, device, do_CAR,
             ops['runtime_preproc_copy'] = time.time() - tic
 
         tic = time.time()
-        logger.info('Generating drift plots ...')
         # st0 will be None if nblocks = 0 (no drift correction)
         if st0 is not None:
             if gui_sorter is not None:
+                logger.info('Generating drift plots ...')
                 gui_sorter.dshift = ops['dshift']
                 gui_sorter.st0 = st0
                 gui_sorter.plotDataReady.emit('drift')
-            else:
+            elif save_plots:
+                logger.info('Generating drift plots ...')
                 kplots.plot_drift_amount(ops, results_dir, tmin=settings['tmin'])
                 kplots.plot_drift_scatter(st0, results_dir, tmin=settings['tmin'])
+            else:
+                logger.info('Skipping drift plots (save_plots=False).')
         ops['runtime_plots'] = time.time() - tic
 
         # Sort spikes and save results

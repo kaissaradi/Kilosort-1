@@ -44,14 +44,26 @@ def plot_drift_amount(ops, results_dir, tmin=0):
     plt.close(fig)
 
 
+# Scatter plots render one matplotlib marker per spike; beyond 500k points the
+# dots completely overplot a 30x14 inch canvas while burning minutes of CPU and
+# tens of GB of RAM on 80M-spike recordings. Stride uniformly to cap work.
+MAX_SCATTER_SPIKES = 500_000
+
+
+def _scatter_subsample_idx(n, limit=MAX_SCATTER_SPIKES):
+    if n <= limit:
+        return None
+    return np.linspace(0, n - 1, limit, dtype=np.int64)
+
+
 def plot_drift_scatter(st0, results_dir, tmin=0):
     fig, ax = plt.subplots(1, 1, figsize=(30,14))
 
-    x = st0[:,0] + tmin  # spike time in seconds
-    y = st0[:,1]         # depth of spike center in microns
-    z = st0[:,2]         # spike amplitude (data)
-    z[z < 10] = 10
-    z[z > 100] = 100
+    sel = _scatter_subsample_idx(st0.shape[0])
+    sub = st0 if sel is None else st0[sel]
+    x = sub[:,0] + tmin  # spike time in seconds
+    y = sub[:,1]         # depth of spike center in microns
+    z = np.clip(sub[:,2], 10, 100)  # spike amplitude (data)
     colors = np.empty((x.shape[0], 4), dtype=float)
 
     bin_idx = np.digitize(z, np.logspace(1, 2, 90))
@@ -96,11 +108,11 @@ def plot_diagnostics(Wall0, clu0, ops, results_dir):
     axes[0][1].set_ylabel('Unit Number')
     axes[0][1].set_title('Spatial Features')
 
-    # Comput spike counts and mean amplitudes
-    n_units = int(clu0.max()) + 1
-    spike_counts = np.zeros(n_units)
-    for i in range(n_units):
-        spike_counts[i] = (clu0[clu0 == i]).size
+    # Compute spike counts in O(N) via bincount instead of O(n_units * N)
+    n_units = int(clu0.max()) + 1 if clu0.size else int(Wall0.shape[0])
+    clu_i = np.asarray(clu0, dtype=np.int64)
+    valid = (clu_i >= 0) & (clu_i < n_units)
+    spike_counts = np.bincount(clu_i[valid], minlength=n_units).astype(float)
     mean_amp = torch.linalg.norm(Wall0, dim=(1,2)).cpu().numpy()
 
     # Bottom left
@@ -126,8 +138,15 @@ def plot_spike_positions(clu, is_refractory, results_dir):
     plt.style.use('dark_background')
     fig, ax = plt.subplots(1, 1, figsize=(30,14))
 
-    # 10 colors in palette, last one is gray for non-frefractory
-    clu = clu.copy()
+    # Get x, y positions, add to scatterplot (uniformly subsampled if huge)
+    positions = np.load(results_dir / 'spike_positions.npy', mmap_mode='r')
+    sel = _scatter_subsample_idx(clu.shape[0])
+    if sel is not None:
+        clu = clu[sel].copy()
+        positions = np.asarray(positions[sel])
+    else:
+        clu = clu.copy()
+        positions = np.asarray(positions)
     # is_ref is indexed by cluster id 0..max (dense after merge remap).
     # Index by label value, not by position in unique() (fails on gaps).
     u = np.unique(clu)
@@ -135,16 +154,8 @@ def plot_spike_positions(clu, is_refractory, results_dir):
     bad_idx = np.isin(clu, bad_units)
     clu = np.mod(clu, 9)
     clu[bad_idx] = 9
-    colors = np.empty((clu.shape[0], 4), dtype=float)
+    colors = PROBE_PLOT_COLORS[clu]
 
-    # Map modded cluster ids to colors
-    for i in range(10):
-        subset = (clu == i)
-        rgba = PROBE_PLOT_COLORS[i]
-        colors[subset] = rgba
-
-    # Get x, y positions, add to scatterplot
-    positions = np.load(results_dir / 'spike_positions.npy')
     xs, ys = positions[:,0], positions[:,1]
     ax.scatter(ys, xs, s=3, c=colors)
     ax.set_xlabel('Depth (um)', fontsize=22)
