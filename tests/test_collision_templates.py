@@ -163,6 +163,41 @@ def test_drop_removes_the_sum_template_before_the_peel(scene, monkeypatch):
     assert ct.drop_collision_templates(ops, U).shape[0] == 4
 
 
+def test_refractory_guard_keeps_independent_third_neuron_and_resolves_true_collision(scene):
+    """A real third neuron whose waveform equals A + B violates A and B's
+    refractory periods and must NOT be resolved away; a genuine collision train
+    (refractory with both A and B) IS resolved."""
+    positions, a, b, far, _, _, tfar, _, rng = scene
+    fs = 30000.0
+    # Refractory parent trains over 600 s (~10 Hz each)
+    ta = np.cumsum(rng.integers(int(0.005 * fs), int(0.18 * fs), size=6000)).astype(np.int64)
+    tb = np.cumsum(rng.integers(int(0.005 * fs), int(0.18 * fs), size=6000)).astype(np.int64)
+    col = _shift(a, 2) + _shift(b, -3)
+    wf = np.stack([a, b, far, col])
+
+    # Case 1: Independent third neuron (~2,000 spikes) -> violates A & B -> REJECTED!
+    t_third = np.cumsum(rng.integers(int(0.01 * fs), int(0.45 * fs), size=2000)).astype(np.int64)
+    near = []
+    found_bad = ct.find_collision_templates(wf, positions, [ta, tb, tfar, t_third],
+                                            near_misses=near, fs=fs)
+    assert found_bad == []
+    assert any(m['unit'] == 3 and m['failed'] == 'refractory' for m in near)
+
+    # Case 2: True collisions (refractory with both A and B) -> RESOLVED!
+    # Pick times > 5 ms from every spike of both A and B.
+    cand = np.sort(rng.integers(int(1.0 * fs), int(min(ta[-1], tb[-1]) - fs), size=400)).astype(np.int64)
+    def far_from(t, ref, min_gap):
+        k = np.searchsorted(ref, t)
+        d1 = np.abs(t - ref[np.clip(k - 1, 0, ref.size - 1)])
+        d2 = np.abs(ref[np.clip(k, 0, ref.size - 1)] - t)
+        return np.minimum(d1, d2) > min_gap
+    ok = far_from(cand + 2, ta, int(0.003 * fs)) & far_from(cand - 3, tb, int(0.003 * fs))
+    t_true = cand[ok]
+    assert t_true.size >= 100
+    found_ok = ct.find_collision_templates(wf, positions, [ta, tb, tfar, t_true], fs=fs)
+    assert [f['unit'] for f in found_ok] == [3]
+
+
 def test_drop_keeps_every_template_when_none_is_a_sum(scene):
     ops, Wall, *_ = _sort_state(scene, with_collision=False)
     U = Wall.transpose(1, 2).contiguous()

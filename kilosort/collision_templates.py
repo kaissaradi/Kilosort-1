@@ -71,6 +71,22 @@ def _present(tc, tu, shift):
     return float(near.mean())
 
 
+def _collision_refractory_ok(tc, tu, shift, fs):
+    """Is C (shifted by `shift`) refractory with parent unit U?
+
+    Every spike of a true collision unit C = A + B IS a spike of A (at
+    t + shift_a) and of B (at t + shift_b), so C cannot fire within the
+    refractory period of either parent. A real third neuron whose waveform
+    resembles a linear combination of two neighbours fires independently of
+    them and violates their refractory periods at ~1.0x chance rate.
+    """
+    from kilosort import same_neuron
+    obs, exp = same_neuron.refractory_counts(tu, tc + int(shift), fs)
+    if exp >= same_neuron.MIN_EXP:
+        return obs <= same_neuron.DIP_RATIO * exp
+    return same_neuron.no_excess(obs, exp)
+
+
 # Threads for find_collision_templates. Each unit's search is independent and
 # runs the same numpy calls on the same arrays; results are collected in unit
 # order. While the pool runs, BLAS is limited to one thread per call, so the
@@ -102,12 +118,16 @@ def _map_units(fn, items):
             return list(ex.map(fn, items))
 
 
-def find_collision_templates(waveforms, positions, trains=None, near_misses=None):
+def find_collision_templates(waveforms, positions, trains=None, near_misses=None,
+                             fs=0.0):
     """Indices of collision templates, with the pair that explains each.
 
     waveforms : (n_units, nt, n_channels) array, one common amplitude unit.
     positions : (n_channels, 2) array, um.
     trains    : list of sorted int64 spike-time arrays (samples), per unit.
+    fs        : sampling rate in Hz. When > 0 with trains, also verifies that
+                C is refractory with BOTH parents (A and B) at their fitted
+                shifts so real intermediate neurons are never absorbed.
 
     Returns a list of dicts: unit, a, b, shift_a, shift_b, r2, r2_single, n.
     shift_x is where unit x's spike lies relative to C's spike time.
@@ -117,6 +137,8 @@ def find_collision_templates(waveforms, positions, trains=None, near_misses=None
     wf = np.asarray(waveforms, dtype=np.float64)
     n_units = wf.shape[0]
     use_trains = trains is not None
+    check_refrac = (use_trains and float(fs) > 0.0
+                    and not os.environ.get('KILOSORT_NO_COLLISION_REFRAC_GUARD'))
     # Without spike trains (templates before the peel) only the waveform
     # rules apply: fit quality, gain over one template, and weights.
     counts = (np.array([t.size for t in trains]) if use_trains
@@ -187,6 +209,10 @@ def find_collision_templates(waveforms, positions, trains=None, near_misses=None
                 _present(trains[c], trains[a], sa) < PRESENT
                 and _present(trains[c], trains[b], sb) < PRESENT):
             why = 'present'
+        elif check_refrac and not (
+                _collision_refractory_ok(trains[c], trains[a], sa, float(fs))
+                and _collision_refractory_ok(trains[c], trains[b], sb, float(fs))):
+            why = 'refractory'
         else:
             return 'found', row
         return why, row
@@ -270,8 +296,9 @@ def resolve_collision_units(ops, Wall, clu, st, tF):
     # forced collisions, which could not be verified. Not adopted.
     positions = np.stack([np.asarray(ops['xc']), np.asarray(ops['yc'])], axis=1)
     near = []
+    fs = float(ops.get('fs', 0.0))
     found = find_collision_templates(wf.cpu().numpy(), positions, trains,
-                                     near_misses=near)
+                                     near_misses=near, fs=fs)
     # A unit named as a member of one pair cannot itself be resolved away.
     members = {f['a'] for f in found} | {f['b'] for f in found}
     near += [dict(f, failed='member') for f in found if f['unit'] in members]
