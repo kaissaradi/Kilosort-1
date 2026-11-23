@@ -557,3 +557,58 @@ def ops_as_string(ops):
     ops_text += p[0] + '\n ' + p[1:-1] + '\n' + p[-1]
 
     return ops_text
+
+
+try:
+    from numba import njit as _njit
+
+    @_njit(cache=True)
+    def _permute_rows_2d_inplace(a, perm, visited):
+        n, d = a.shape
+        tmp = np.empty(d, dtype=a.dtype)
+        for i in range(n):
+            if visited[i]:
+                continue
+            p = perm[i]
+            if p == i:
+                visited[i] = 1
+                continue
+            for j in range(d):
+                tmp[j] = a[i, j]
+            cur = i
+            while True:
+                visited[cur] = 1
+                nxt = perm[cur]
+                if nxt == i:
+                    for j in range(d):
+                        a[cur, j] = tmp[j]
+                    break
+                for j in range(d):
+                    a[cur, j] = a[nxt, j]
+                cur = nxt
+except Exception:  # pragma: no cover
+    _permute_rows_2d_inplace = None
+
+
+def permute_rows_inplace(arr, perm):
+    """Apply row permutation `arr[perm]` in-place on a contiguous CPU tensor/ndarray.
+
+    Bit-identical to `arr[perm]` while using only `len(perm)` bytes of auxiliary
+    memory instead of allocating a full second copy of `arr` (~19.2 GB saved for
+    an 80M-spike `tF` tensor). Falls back to out-of-place indexing for CUDA or
+    non-contiguous inputs.
+    """
+    n = int(arr.shape[0])
+    if n <= 1:
+        return arr
+    is_torch = torch.is_tensor(arr)
+    if _permute_rows_2d_inplace is None or (is_torch and (arr.is_cuda or not arr.is_contiguous())):
+        return arr[torch.from_numpy(perm).to(arr.device)] if is_torch else arr[perm]
+    arr_np = arr.numpy() if is_torch else arr
+    if not arr_np.flags['C_CONTIGUOUS'] or not arr_np.flags['WRITEABLE']:
+        return arr[torch.from_numpy(perm)] if is_torch else arr[perm]
+    perm_i64 = np.ascontiguousarray(perm, dtype=np.int64)
+    flat = arr_np.reshape(n, -1)
+    visited = np.zeros(n, dtype=np.uint8)
+    _permute_rows_2d_inplace(flat, perm_i64, visited)
+    return arr

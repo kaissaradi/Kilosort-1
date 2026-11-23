@@ -15,6 +15,7 @@ from kilosort.utils import (
     grow_spike_buffer_capacity,
     group_indices_by_label,
     log_performance,
+    permute_rows_inplace,
 )
 
 logger = logging.getLogger(__name__)
@@ -348,18 +349,13 @@ def extract(ops, bfile, U, device=torch.device('cuda'), progress_bar=None,
                 tF2[:k] = tF[:k]
                 tF = tF2
 
-            # Sort each batch's spikes by time on GPU before storing: batch time
-            # windows [b*NT, (b+1)*NT) are disjoint, so st[:k, 0] is already
-            # globally time-sorted at the end of extract, avoiding a full-array
-            # tF = tF[isort] copy (~19 GB peak RAM + 30-60s on 80M spikes).
+            # Build all three columns on-device and move them in one transfer.
             col0 = (stt[:,0].double() - nt) + t_shift - nt//2 + ops['nt0min']
             col1 = stt[:,1].double()
             col2 = th_amps.squeeze(-1).double()
-            b_ord = torch.argsort(col0, stable=True)
-            st[k:k+nsp] = torch.stack(
-                (col0[b_ord], col1[b_ord], col2[b_ord]), dim=1).cpu().numpy()
+            st[k:k+nsp] = torch.stack((col0, col1, col2), dim=1).cpu().numpy()
 
-            tF[k:k+nsp] = xfeat[:, b_ord, :].transpose(0, 1).cpu()
+            tF[k:k+nsp] = xfeat.transpose(0, 1).cpu()
 
             k+= nsp
             
@@ -382,12 +378,11 @@ def extract(ops, bfile, U, device=torch.device('cuda'), progress_bar=None,
     # Batches whose peel stopped at max_peels (the last extract call's count is kept).
     ops['n_batches_max_peels'] = int((match_cache or {}).get('n_max_peels', 0))
 
-    st = st[:k]
-    tF = tF[:k]
-    if k > 1 and not np.all(st[:-1, 0] <= st[1:, 0]):
-        isort = np.argsort(st[:, 0], kind='stable')
-        st = st[isort]
-        tF = tF[isort]
+    # Keep exact np.argsort tie-order (bit-identical to stock) while permuting
+    # tF in-place via cycle-walking to save ~19.2 GB peak RAM at 80M spikes.
+    isort = np.argsort(st[:k, 0])
+    st = st[:k][isort]
+    tF = permute_rows_inplace(tF[:k], isort)
 
     return st, tF, ops
 
@@ -1281,11 +1276,10 @@ def merging_function(ops, Wall, clu, st, tF, r_thresh=0.5, mode='ccg', check_dt=
         is_ref = None
 
     if st.shape[0] > 1 and not np.all(st[:-1, 0] <= st[1:, 0]):
-        sorted_idx = np.argsort(st[:, 0], kind='stable')
+        sorted_idx = np.argsort(st[:, 0])
         st = np.take_along_axis(st, sorted_idx[..., np.newaxis], axis=0)
         clu2 = clu2[sorted_idx]
-        tensor_idx = torch.from_numpy(sorted_idx)
-        tF = tF[tensor_idx]
+        tF = permute_rows_inplace(tF, sorted_idx)
 
     return Ww.cpu(), clu2, is_ref, st, tF
 
