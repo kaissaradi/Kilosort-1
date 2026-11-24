@@ -219,6 +219,18 @@ def decide(ta, tb, fs, offset=0, sep=None, ei_cos=None, ei_norm_ratio=None):
         st['p'] = p
         ok = obs <= DIP_RATIO * exp and p <= DIP_P
         if ok:
+            # A large neuron on the same electrode can shadow a half-amplitude
+            # neighbor out to ~1.5 ms, creating a false refractory dip. When
+            # the two EIs disagree sharply in amplitude, verify on lag-aligned
+            # waveforms before merging.
+            if (not os.environ.get('KILOSORT_NO_DIP_AMP_CHECK')
+                    and ei_norm_ratio is not None
+                    and ei_norm_ratio < BORDER_NORM_RATIO):
+                s = sep() if sep is not None else None
+                st['separable'] = s
+                if s is None:
+                    return False, 'dip_amp_undecided', st
+                return (not s), ('dip' if not s else 'dip_amp_separable'), st
             return True, 'dip', st
         if (not os.environ.get('KILOSORT_NO_BORDERLINE_DIP')
                 and obs <= BORDER_DIP_RATIO * exp
@@ -445,7 +457,7 @@ def find_merges(ops, bfile, st, clu, n_units, device, E=None, cnt=None, shift=No
         nr = float(min(ei_norm[i], ei_norm[j]) / max(ei_norm[i], ei_norm[j], 1e-12))
         _, r0, _ = decide(train(a), train(b), fs, offset=o_ab,
                           ei_cos=float(cos[k]), ei_norm_ratio=nr)
-        if r0 in ('low_power_undecided', 'borderline_dip_undecided'):
+        if r0 in ('low_power_undecided', 'borderline_dip_undecided', 'dip_amp_undecided'):
             need.append((a, b, o_ab))
     tic = time.time()
     sep_cache = _separable_many(ops, bfile, E, need, sep_rows, t_all, ib_all, device)
@@ -501,7 +513,7 @@ def find_merges(ops, bfile, st, clu, n_units, device, E=None, cnt=None, shift=No
                     nr2 = float(min(ei_norm[i2], ei_norm[j2]) / max(ei_norm[i2], ei_norm[j2], 1e-12))
                     _, r2, _ = decide(group_train(A2), group_train(B2), fs, offset=O_ab2,
                                       ei_cos=float(cos[k2]), ei_norm_ratio=nr2)
-                    if r2 in ('low_power_undecided', 'borderline_dip_undecided'):
+                    if r2 in ('low_power_undecided', 'borderline_dip_undecided', 'dip_amp_undecided'):
                         seen.add(okey2)
                         batch_reqs.append((a2, b2, o2))
                 miss_cache.update(_separable_many(

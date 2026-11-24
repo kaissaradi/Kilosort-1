@@ -571,3 +571,28 @@ def test_apply_merges_single_copy_preserves_caller_tF():
     assert st2[:, 0].tolist() == [100, 300, 498, 698, 900]
     assert clu2.tolist() == [0, 0, 0, 0, 1]
     assert tF2.shape[0] == 5 and Wall2.shape[0] == 2
+
+
+def test_dip_amplitude_mismatch_verifies_waveform_separability(monkeypatch):
+    """A strong CCG dip between two sharply different-amplitude EIs must be
+    verified via sep() so a peeling-shadow dip never merges two distinct cells."""
+    monkeypatch.delenv('KILOSORT_NO_DIP_AMP_CHECK', raising=False)
+    rng = np.random.default_rng(123)
+    a, b = big_first(*split(rng, refractory(rng, 20.0)))
+    # Matching amplitude -> direct dip merge without needing sep()
+    ok, rule, _ = sn.decide(a, b, FS, ei_cos=0.92, ei_norm_ratio=0.90)
+    assert ok and rule == 'dip'
+    # Sharp amplitude mismatch (0.50 < BORDER_NORM_RATIO=0.70):
+    # without sep -> undecided (triggers clip fetch)
+    ok, rule, _ = sn.decide(a, b, FS, ei_cos=0.91, ei_norm_ratio=0.50)
+    assert not ok and rule == 'dip_amp_undecided'
+    # separable waveforms -> vetoed!
+    ok, rule, _ = sn.decide(a, b, FS, sep=lambda: True, ei_cos=0.91, ei_norm_ratio=0.50)
+    assert not ok and rule == 'dip_amp_separable'
+    # non-separable waveforms (e.g. continuous burst amplitude bridge) -> still merges!
+    ok, rule, _ = sn.decide(a, b, FS, sep=lambda: False, ei_cos=0.91, ei_norm_ratio=0.50)
+    assert ok and rule == 'dip'
+    # check-only switch restores unchecked dip merge
+    monkeypatch.setenv('KILOSORT_NO_DIP_AMP_CHECK', '1')
+    ok, rule, _ = sn.decide(a, b, FS, sep=lambda: True, ei_cos=0.91, ei_norm_ratio=0.50)
+    assert ok and rule == 'dip'
