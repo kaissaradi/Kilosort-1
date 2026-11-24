@@ -620,11 +620,14 @@ def write_pairs_table(results_dir, rows):
             f.write('\t'.join(str(r[c]) for c in PAIR_COLS) + '\n')
 
 
-def apply_merges(ops, st, clu, tF, Wall, target, off, shadow, dropped=None):
+def apply_merges(ops, st, clu, tF, Wall, target, off, shadow, dropped=None, inplace=False):
     """Remove dropped rows; relabel, move and de-duplicate spikes of merged units; drop
     absorbed units from Wall and renumber. Rows stay aligned and sorted by time.
+    inplace=True permutes CPU `tF` in-place via `permute_rows_inplace` to avoid
+    allocating a second ~20-36 GB copy on 80M-spike recordings.
     Returns (st, clu, tF, Wall, n_duplicates_removed)."""
     from kilosort.template_matching import roll_features
+    from kilosort.utils import permute_rows_inplace
     n_units = int(Wall.shape[0])
     clu = np.asarray(clu).astype(np.int64)
     moved = np.flatnonzero(target != np.arange(n_units))
@@ -667,8 +670,19 @@ def apply_merges(ops, st, clu, tF, Wall, target, off, shadow, dropped=None):
         clu_live = clu_live[kk]
         clu_old = clu_old[kk]
         orig = orig[kk]
-    # Single copy/gather of tF, then roll features only for surviving shifted spikes.
-    tF = tF[torch.as_tensor(orig, device=tF.device)]
+    # Single copy/gather of tF (or zero-copy in-place permutation when caller
+    # transfers ownership), then roll features only for surviving shifted spikes.
+    if inplace and torch.is_tensor(tF) and not tF.is_cuda and tF.is_contiguous():
+        n_orig = int(tF.shape[0])
+        if orig.size == n_orig:
+            tF = permute_rows_inplace(tF, orig)
+        else:
+            used = np.zeros(n_orig, dtype=bool)
+            used[orig] = True
+            perm = np.concatenate([orig, np.flatnonzero(~used)])
+            tF = permute_rows_inplace(tF, perm)[:orig.size]
+    else:
+        tF = tF[torch.as_tensor(orig, device=tF.device)]
     shifted_units = [int(u) for u in moved if int(off[u]) != 0]
     if shifted_units:
         W = ops['wPCA'].contiguous()
@@ -708,7 +722,8 @@ def run(ops, bfile, st, clu, tF, Wall, device, results_dir=None):
     target, off, dropped, log = find_merges(ops, bfile, st, clu, n_units, device, info=info)
     fs = float(ops['fs'])
     st, clu, tF, Wall, n_dup = apply_merges(ops, st, clu, tF, Wall, target, off,
-                                            _samples(SHADOW_MS, fs), dropped)
+                                            _samples(SHADOW_MS, fs), dropped,
+                                            inplace=True)
     from kilosort.template_matching import drop_spikes_outside_recording
     st, clu, tF = drop_spikes_outside_recording(st, clu, tF, bfile.n_samples, 'same-neuron merge')
     # One main-channel definition: the EI energy argmax that the candidate distance above

@@ -571,6 +571,14 @@ def test_apply_merges_single_copy_preserves_caller_tF():
     assert st2[:, 0].tolist() == [100, 300, 498, 698, 900]
     assert clu2.tolist() == [0, 0, 0, 0, 1]
     assert tF2.shape[0] == 5 and Wall2.shape[0] == 2
+    # inplace=True produces bit-identical results without copying tF storage
+    tF_ip = tF_orig.clone()
+    st3, clu3, tF3, Wall3, n_dup3 = sn.apply_merges(
+        ops, st, clu, tF_ip, Wall, target, off, 10, dropped=dropped, inplace=True)
+    assert n_dup3 == n_dup
+    assert np.array_equal(st3, st2) and np.array_equal(clu3, clu2)
+    assert torch.equal(tF3, tF2) and torch.equal(Wall3, Wall2)
+    assert tF3.data_ptr() == tF_ip.data_ptr()
 
 
 def test_dip_amplitude_mismatch_verifies_waveform_separability(monkeypatch):

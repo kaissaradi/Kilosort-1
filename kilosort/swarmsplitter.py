@@ -103,6 +103,129 @@ def _gmm_ll(x, w, mu, sd):
     return np.log(np.maximum(p, 1e-300))
 
 
+@njit(cache=True, nogil=True)
+def _gmm_split_nb(x, pos, iters=60):
+    """Exact 1-D 1-vs-2 Gaussian EM matching `_gmm_split`, zero-alloc and GIL-free."""
+    n = x.size
+    inv_sqrt_2pi = 1.0 / math.sqrt(2.0 * math.pi)
+    s = 0.0
+    for i in range(n):
+        s += x[i]
+    m_all = s / n
+    v = 0.0
+    for i in range(n):
+        d = x[i] - m_all
+        v += d * d
+    sd_all = math.sqrt(v / n)
+    if sd_all < 1e-6:
+        sd_all = 1e-6
+    inv_sd_all = 1.0 / sd_all
+    norm_all = inv_sd_all * inv_sqrt_2pi
+    ll1 = 0.0
+    for i in range(n):
+        z = (x[i] - m_all) * inv_sd_all
+        p = math.exp(-0.5 * z * z) * norm_all
+        if p < 1e-300:
+            p = 1e-300
+        ll1 += math.log(p)
+
+    n0 = 0
+    n1 = 0
+    s0 = 0.0
+    s1 = 0.0
+    for i in range(n):
+        if pos[i]:
+            n0 += 1
+            s0 += x[i]
+        else:
+            n1 += 1
+            s1 += x[i]
+    w0 = n0 / n
+    w1 = 1.0 - w0
+    mu0 = s0 / n0
+    mu1 = s1 / n1
+    v0 = 0.0
+    v1 = 0.0
+    for i in range(n):
+        if pos[i]:
+            d = x[i] - mu0
+            v0 += d * d
+        else:
+            d = x[i] - mu1
+            v1 += d * d
+    sd0 = math.sqrt(v0 / n0)
+    sd1 = math.sqrt(v1 / n1)
+    if sd0 < 1e-3:
+        sd0 = 1e-3
+    if sd1 < 1e-3:
+        sd1 = 1e-3
+
+    for _ in range(iters):
+        inv0 = 1.0 / sd0
+        inv1 = 1.0 / sd1
+        c0 = w0 * inv0
+        c1 = w1 * inv1
+        old_mu0 = mu0
+        old_mu1 = mu1
+        nk0 = 0.0
+        nk1 = 0.0
+        dm0 = 0.0
+        dm1 = 0.0
+        dq0 = 0.0
+        dq1 = 0.0
+        for i in range(n):
+            xi = x[i]
+            d0 = xi - old_mu0
+            d1 = xi - old_mu1
+            z0 = d0 * inv0
+            z1 = d1 * inv1
+            p0 = c0 * math.exp(-0.5 * z0 * z0) + 1e-300
+            p1 = c1 * math.exp(-0.5 * z1 * z1) + 1e-300
+            inv_ps = 1.0 / (p0 + p1)
+            r0 = p0 * inv_ps
+            r1 = p1 * inv_ps
+            nk0 += r0
+            nk1 += r1
+            dm0 += r0 * d0
+            dm1 += r1 * d1
+            dq0 += r0 * d0 * d0
+            dq1 += r1 * d1 * d1
+        w0 = nk0 / n
+        w1 = nk1 / n
+        shift0 = dm0 / nk0
+        shift1 = dm1 / nk1
+        mu0 = old_mu0 + shift0
+        mu1 = old_mu1 + shift1
+        var0 = dq0 / nk0 - shift0 * shift0
+        var1 = dq1 / nk1 - shift1 * shift1
+        if var0 < 1e-6:
+            var0 = 1e-6
+        if var1 < 1e-6:
+            var1 = 1e-6
+        sd0 = math.sqrt(var0)
+        sd1 = math.sqrt(var1)
+
+    inv0 = 1.0 / sd0
+    inv1 = 1.0 / sd1
+    c0 = w0 * inv0 * inv_sqrt_2pi
+    c1 = w1 * inv1 * inv_sqrt_2pi
+    ll2 = 0.0
+    for i in range(n):
+        xi = x[i]
+        z0 = (xi - mu0) * inv0
+        z1 = (xi - mu1) * inv1
+        p = c0 * math.exp(-0.5 * z0 * z0) + c1 * math.exp(-0.5 * z1 * z1)
+        if p < 1e-300:
+            p = 1e-300
+        ll2 += math.log(p)
+    min_sd = sd0 if sd0 < sd1 else sd1
+    if min_sd < 1e-6:
+        min_sd = 1e-6
+    sep = abs(mu0 - mu1) / min_sd
+    min_w = w0 if w0 < w1 else w1
+    return 2.0 * (ll2 - ll1) - 3.0 * math.log(n), min_w * n, sep
+
+
 def _gmm_split(x, labels, iters=60):
     """1 vs 2 Gaussians on a 1-D projection, EM started from the labels.
 
@@ -110,9 +233,13 @@ def _gmm_split(x, labels, iters=60):
     the expected spike count of the smaller one, sep is the distance between
     the two means in units of the narrower SD.
     """
-    x = np.asarray(x, float)
+    x = np.ascontiguousarray(x, dtype=np.float64)
+    pos = np.ascontiguousarray(np.asarray(labels) > 0, dtype=np.bool_)
     n = x.size
-    pos = labels > 0
+    n_pos = int(pos.sum())
+    if n > 0 and 0 < n_pos < n:
+        dbic, n_minor, sep = _gmm_split_nb(x, pos, int(iters))
+        return float(dbic), float(n_minor), float(sep)
     ll1 = _gmm_ll(x, [1.0], [x.mean()], [max(x.std(), 1e-6)]).sum()
     w = np.array([pos.mean(), 1 - pos.mean()])
     mu = np.array([x[pos].mean(), x[~pos].mean()])
