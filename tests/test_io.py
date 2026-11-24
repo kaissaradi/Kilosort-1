@@ -442,3 +442,71 @@ def test_single_batch_right_edge_replicate(tmp_path):
     # Last batch right-pads by edge replicate of its last loaded sample
     # Find first all-zero-or-replicated tail: last column equals previous
     assert torch.equal(Xlast[:, -1:], Xlast[:, -2:-1])
+
+
+def test_transpose_cast_into_bit_identical(torch_device):
+    """GPU Triton transpose+cast matches torch src.T.float() bit-for-bit."""
+    rng = np.random.default_rng(7)
+    for dt in (np.int16, np.int32, np.float32, np.float64, np.uint8):
+        if np.issubdtype(dt, np.integer):
+            arr = rng.integers(0, 120, size=(317, 73), dtype=dt)
+        else:
+            arr = rng.standard_normal((317, 73)).astype(dt)
+        src = torch.from_numpy(arr).to(torch_device)
+        dst = torch.empty((73, 400), dtype=torch.float32, device=torch_device)
+        dst.fill_(-999.0)
+        sub = dst[:, 31:31 + 317]
+        io._transpose_cast_into(src, sub)
+        ref = src.T.float()
+        assert torch.equal(sub, ref), dt
+        assert torch.all(dst[:, :31] == -999.0)
+        assert torch.all(dst[:, 31 + 317:] == -999.0)
+
+
+def test_iter_batches_ids_and_car_bit_identical(tmp_path, torch_device):
+    """iter_batches(batch_ids=...) and fast CAR match legacy transpose/median bit-for-bit."""
+    from kilosort.preprocessing import get_highpass_filter
+
+    rng = np.random.default_rng(11)
+    NT, nt = 1200, 31
+    for n_chan_bin, n_chan in ((385, 383), (386, 384)):
+        n_samples = NT * 3 + 500
+        raw = rng.integers(-2000, 2000, size=(n_samples, n_chan_bin), dtype=np.int16)
+        path = tmp_path / f'bin_{n_chan}.bin'
+        raw.tofile(path)
+        hp = get_highpass_filter(fs=20000, cutoff=300, device=torch_device)
+        chan_map = np.arange(n_chan, dtype=np.int64)
+        bf = io.BinaryFiltered(
+            path, n_chan_bin=n_chan_bin, fs=20000, NT=NT, nt=nt,
+            chan_map=chan_map, hp_filter=hp, device=torch_device,
+            do_CAR=True, dtype='int16',
+        )
+        # Legacy reference: CPU transpose + dim-0 median
+        refs = {}
+        for b in range(bf.n_batches):
+            X_raw, _ = bf._padded_to_torch(
+                *bf._read_padded_raw(b, pin=False, transpose=True))
+            X_ref = X_raw[chan_map]
+            X_ref = X_ref - X_ref.mean(1, keepdim=True)
+            X_ref = X_ref - torch.median(X_ref, 0)[0]
+            refs[b] = X_ref
+        # Fast padded_batch_to_torch + iter_batches (full and subset batch_ids)
+        for b in range(bf.n_batches):
+            assert torch.equal(bf.padded_batch_to_torch(b, skip_preproc=True), refs[b])
+        all_fast = list(bf.iter_batches(skip_preproc=True))
+        assert len(all_fast) == bf.n_batches
+        for b, X in enumerate(all_fast):
+            assert torch.equal(X, refs[b])
+        sub_ids = [bf.n_batches - 1, 0, 2]
+        sub_fast = list(bf.iter_batches(skip_preproc=True, batch_ids=sub_ids))
+        for b, X in zip(sub_ids, sub_fast):
+            assert torch.equal(X, refs[b])
+        # Single-element and empty batch_ids
+        one = list(bf.iter_batches(skip_preproc=True, batch_ids=[1]))
+        assert len(one) == 1 and torch.equal(one[0], refs[1])
+        assert list(bf.iter_batches(skip_preproc=True, batch_ids=[])) == []
+        # Full filtered path (with hp_filter) also bit-identical between sequential & iter_batches
+        full_ref = [bf.padded_batch_to_torch(b) for b in sub_ids]
+        full_iter = list(bf.iter_batches(batch_ids=sub_ids))
+        for r, x in zip(full_ref, full_iter):
+            assert torch.equal(r, x)

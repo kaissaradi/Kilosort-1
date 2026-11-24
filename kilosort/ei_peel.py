@@ -108,17 +108,23 @@ def unit_eis(ops, bfile, st, clu, n_units, mode, device=torch.device('cuda'), se
     idx_sorted = idx[b_ord]
     uniq_b, b_starts = np.unique(ib_sorted, return_index=True)
     b_ends = np.r_[b_starts[1:], idx_sorted.size]
-    for b, s0, s1 in zip(uniq_b, b_starts, b_ends):
-        sel_all = idx_sorted[s0:s1]
-        X = bfile.padded_batch_to_torch(int(b), ops)
-        for k0 in range(0, sel_all.size, 1000):
-            sel = sel_all[k0:k0 + 1000]
-            t = torch.as_tensor(xy1[sel], device=device)
-            clips = X[:, t.unsqueeze(1) + tw].permute(1, 0, 2).contiguous()   # (n_sp, n_chan, L)
-            u = torch.as_tensor(clu[sel], device=device)
-            S1.index_add_(0, u, clips)
-            S2.index_add_(0, u, (clips[:, :, S:S + nt] ** 2).sum(-1))
-            cnt.index_add_(0, u, torch.ones(u.numel(), device=device))
+    if uniq_b.size:
+        if getattr(bfile, '_iter_batches_supports_ids', False):
+            batch_iter = zip(uniq_b, b_starts, b_ends,
+                             bfile.iter_batches(ops, batch_ids=uniq_b))
+        else:
+            batch_iter = ((b, s0, s1, bfile.padded_batch_to_torch(int(b), ops))
+                          for b, s0, s1 in zip(uniq_b, b_starts, b_ends))
+        for b, s0, s1, X in batch_iter:
+            sel_all = idx_sorted[s0:s1]
+            for k0 in range(0, sel_all.size, 1000):
+                sel = sel_all[k0:k0 + 1000]
+                t = torch.as_tensor(xy1[sel], device=device)
+                clips = X[:, t.unsqueeze(1) + tw].permute(1, 0, 2).contiguous()   # (n_sp, n_chan, L)
+                u = torch.as_tensor(clu[sel], device=device)
+                S1.index_add_(0, u, clips)
+                S2.index_add_(0, u, (clips[:, :, S:S + nt] ** 2).sum(-1))
+                cnt.index_add_(0, u, torch.ones(u.numel(), device=device))
     n = cnt.clamp_min(1)
     M = S1 / n[:, None, None]
     # significance on the template window: energy of the mean vs. the energy noise alone leaves in a mean of n clips

@@ -75,8 +75,12 @@ def extract_wPCA_wTEMP(ops, bfile, nt=61, twav_min=20, Th_single_ch=6, nskip=25,
     # Fixed window for every batch of clip collection.
     tarange = torch.arange(nt, device=device)
     i = 0
-    for j in range(0, bfile.n_batches, nskip):
-        X = bfile.padded_batch_to_torch(j, ops)
+    batch_ids = list(range(0, bfile.n_batches, nskip))
+    if getattr(bfile, '_iter_batches_supports_ids', False):
+        batches = bfile.iter_batches(ops, batch_ids=batch_ids)
+    else:
+        batches = (bfile.padded_batch_to_torch(j, ops) for j in batch_ids)
+    for X in batches:
         
         clips_new = extract_snippets(
             X, nt=nt, twav_min=twav_min, Th_single_ch=Th_single_ch,

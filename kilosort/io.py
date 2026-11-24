@@ -25,6 +25,72 @@ from kilosort.utils import log_performance
 
 _torch_warning = ".*PyTorch does not support non-writable tensors"
 
+_NP_TO_TORCH_DTYPE = {
+    np.dtype('int16'): torch.int16,
+    np.dtype('float32'): torch.float32,
+    np.dtype('int32'): torch.int32,
+    np.dtype('int8'): torch.int8,
+    np.dtype('uint8'): torch.uint8,
+    np.dtype('float64'): torch.float64,
+}
+
+try:
+    import triton as _triton
+    import triton.language as _tl
+
+    @_triton.jit
+    def _transpose_cast_f32_kernel(
+        src_ptr, dst_ptr,
+        T, C,
+        src_st, src_sc,
+        dst_sc, dst_st,
+        BLOCK_T: _tl.constexpr,
+        BLOCK_C: _tl.constexpr,
+    ):
+        pid_t = _tl.program_id(0)
+        pid_c = _tl.program_id(1)
+        t_off = pid_t * BLOCK_T + _tl.arange(0, BLOCK_T)
+        c_off = pid_c * BLOCK_C + _tl.arange(0, BLOCK_C)
+        t_mask = t_off < T
+        c_mask = c_off < C
+        vals = _tl.load(
+            src_ptr + t_off[:, None] * src_st + c_off[None, :] * src_sc,
+            mask=t_mask[:, None] & c_mask[None, :],
+            other=0,
+        )
+        _tl.store(
+            dst_ptr + c_off[:, None] * dst_sc + t_off[None, :] * dst_st,
+            _tl.trans(vals).to(_tl.float32),
+            mask=c_mask[:, None] & t_mask[None, :],
+        )
+
+    _HAS_TRITON_TRANSPOSE = True
+except Exception:
+    _HAS_TRITON_TRANSPOSE = False
+
+
+def _transpose_cast_into(src, dst):
+    """Copy `src` (nsamp, n_chan) transposed and cast to float32 into `dst` (n_chan, nsamp).
+
+    Bit-identical to `dst.copy_(src.T.float())`. Uses a tiled Triton kernel on
+    CUDA to avoid both a strided CPU transpose and a non-tiled GPU strided copy.
+    """
+    if src.numel() == 0:
+        return
+    if (_HAS_TRITON_TRANSPOSE and src.is_cuda and dst.is_cuda
+            and dst.dtype == torch.float32):
+        T, C = src.shape
+        BLOCK_T, BLOCK_C = 32, 32
+        grid = (_triton.cdiv(T, BLOCK_T), _triton.cdiv(C, BLOCK_C))
+        _transpose_cast_f32_kernel[grid](
+            src, dst, T, C,
+            src.stride(0), src.stride(1),
+            dst.stride(0), dst.stride(1),
+            BLOCK_T, BLOCK_C,
+        )
+    else:
+        dst.copy_(src.T)
+
 
 def _validate_save_to_phy_inputs(st, clu, tF, Wall, ops):
     """Validate the aligned spike arrays before creating any export files."""
@@ -977,19 +1043,21 @@ class BinaryRWFile:
         self.batch_downsampling = downsampling
         self.n_batches = np.int64(self.n_batches_raw / self.batch_downsampling)
 
-    def _read_padded_raw(self, ibatch, pin=False):
+    _iter_batches_supports_ids = True
+
+    def _read_padded_raw(self, ibatch, pin=False, transpose=True):
         """Disk/numpy half of `padded_batch_to_torch`.
 
         Contains no CUDA kernels, so it is safe to run in a background
-        thread (see `iter_batches`). Returns the (n_chan, nsamp) array along
-        with the scaled batch index and batch edges, to be passed to
-        `_padded_to_torch`.
+        thread (see `iter_batches`). Returns the (n_chan, nsamp) array (or
+        (nsamp, n_chan) when `transpose=False`, letting `_padded_to_torch`
+        transpose on the GPU) along with the scaled batch index and edges.
 
-        pin=True (iter_batches on a CUDA device) returns the batch as a
-        contiguous (n_chan, nsamp) tensor in pinned host memory instead of a
-        transposed numpy view. Same values, same dtype: it moves the transpose
-        and the page-locking out of the main thread, and lets the device copy
-        run asynchronously (see `_to_device`).
+        pin=True (iter_batches on a CUDA device) returns a contiguous tensor
+        in pinned host memory so the device copy runs asynchronously (see
+        `_to_device`). With `transpose=False`, raw slices copy straight from
+        the memmap into pinned memory in file order — eliminating both the
+        extra numpy copy and the strided CPU transpose (~22 ms/batch on NP1).
         """
         ibatch *= self.batch_downsampling
         bstart, bend = self._get_batch_edges(ibatch)
@@ -1006,14 +1074,20 @@ class BinaryRWFile:
         if self.shift is not None:
             data = data + self.shift
 
-        # Force the memmap pages to be read here, in file order (sequential
-        # copy), rather than lazily inside the device transfer, so that a
-        # prefetching thread absorbs the disk wait instead of the GPU loop.
-        # The transpose stays a view: torch's multithreaded copy handles it
-        # during the device transfer, exactly as before.
-        data = np.ascontiguousarray(data)
-        data = data.T
         if pin:
+            if not transpose:
+                dt = data.dtype
+                tdtype = _NP_TO_TORCH_DTYPE.get(dt) if dt.isnative else None
+                if tdtype is not None:
+                    with torch.cuda.device(torch.device(self.device)):
+                        pinned = torch.empty(data.shape, dtype=tdtype,
+                                             pin_memory=True)
+                    pinned.numpy()[:] = data
+                    data = pinned
+                    return data, ibatch, bstart, bend, False
+            data = np.ascontiguousarray(data)
+            if transpose:
+                data = data.T
             src = torch.from_numpy(data)
             # The worker thread's current device is cuda:0 by default; pin in
             # the sort device's context.
@@ -1022,8 +1096,16 @@ class BinaryRWFile:
                                      pin_memory=True)
             pinned.copy_(src)
             data = pinned
+        else:
+            # Force the memmap pages to be read here, in file order (sequential
+            # copy), rather than lazily inside the device transfer.
+            data = np.ascontiguousarray(data)
+            if transpose:
+                data = data.T
 
-        return data, ibatch, bstart, bend
+        if transpose:
+            return data, ibatch, bstart, bend
+        return data, ibatch, bstart, bend, False
 
     def _to_device(self, data):
         """`torch.from_numpy(data).to(self.device)` for a numpy batch; for a
@@ -1034,13 +1116,14 @@ class BinaryRWFile:
             return data.to(self.device, non_blocking=True)
         return torch.from_numpy(data).to(self.device)
 
-    def _padded_to_torch(self, data, ibatch, bstart, bend):
+    def _padded_to_torch(self, data, ibatch, bstart, bend, transposed=True):
         """Device half of `padded_batch_to_torch`.
 
         `ibatch` must already be scaled by batch_downsampling, as returned by
-        `_read_padded_raw`.
+        `_read_padded_raw`. `transposed=True` expects (n_chan, nsamp);
+        `transposed=False` expects (nsamp, n_chan) and transposes on device.
         """
-        nsamp = data.shape[-1]
+        nsamp = data.shape[-1] if transposed else data.shape[0]
         # empty: every branch fully writes X (copy + edge-replicate pads).
         # zeros was pure bandwidth (~n_chan × (NT+2nt) per batch) on the
         # detect/extract hot path.
@@ -1053,7 +1136,11 @@ class BinaryRWFile:
 
             # fix the data at the edges for the first and last batch
             if ibatch == 0:
-                X[:, self.nt : self.nt+nsamp] = self._to_device(data).float()
+                if transposed:
+                    X[:, self.nt : self.nt+nsamp] = self._to_device(data).float()
+                else:
+                    _transpose_cast_into(
+                        self._to_device(data), X[:, self.nt : self.nt+nsamp])
                 X[:, :self.nt] = X[:, self.nt : self.nt+1]
                 bstart = self.imin - self.nt
                 if self.n_batches == 1:
@@ -1066,11 +1153,17 @@ class BinaryRWFile:
                         X[:, end:] = X[:, end - 1 : end]
                     bend += self.nt
             elif ibatch == self.n_batches-1:
-                X[:, :nsamp] = self._to_device(data).float()
+                if transposed:
+                    X[:, :nsamp] = self._to_device(data).float()
+                else:
+                    _transpose_cast_into(self._to_device(data), X[:, :nsamp])
                 X[:, nsamp:] = X[:, nsamp-1:nsamp]
                 bend += self.nt
             else:
-                X[:] = self._to_device(data).float()
+                if transposed:
+                    X[:] = self._to_device(data).float()
+                else:
+                    _transpose_cast_into(self._to_device(data), X)
 
         return X, [bstart, bend]
 
@@ -1083,36 +1176,55 @@ class BinaryRWFile:
         X, _ = self._padded_to_torch(*raw)
         return X
 
-    def iter_batches(self, ops=None, skip_preproc=False):
-        """Yield `padded_batch_to_torch(i, ...)` for every batch, prefetched.
+    def iter_batches(self, ops=None, skip_preproc=False, batch_ids=None):
+        """Yield `padded_batch_to_torch(i, ...)` for every batch (or `batch_ids`), prefetched.
 
-        A single worker thread reads batch i+1 from disk (numpy/memmap only,
-        no CUDA) while the caller works on batch i, overlapping disk latency
-        with GPU compute. Results are identical to calling
+        A single worker thread reads the next batch from disk (numpy/memmap
+        only, no CUDA) while the caller works on the current batch, overlapping
+        disk latency with GPU compute. Results are bit-identical to calling
         `padded_batch_to_torch` sequentially.
         """
         from concurrent.futures import ThreadPoolExecutor
 
-        n_batches = int(self.n_batches)
-        if n_batches <= 0:
-            return
-        # On CUDA the worker also lays the batch out in pinned memory, so the
-        # main thread's device copy is asynchronous instead of a blocking
-        # transpose + pageable copy (~5 ms per batch at 519 x 10122 int16).
+        if batch_ids is None:
+            n_batches = int(self.n_batches)
+            if n_batches <= 0:
+                return
+            ids = range(n_batches)
+            n_ids = n_batches
+        else:
+            ids = [int(b) for b in batch_ids]
+            n_ids = len(ids)
+            if n_ids == 0:
+                return
+
+        # On CUDA the worker lays the batch out contiguously in pinned memory
+        # (nsamp, n_chan) and _padded_to_torch transposes on the GPU, avoiding
+        # both a blocking pageable copy and a strided CPU transpose.
         pin = (torch.device(self.device).type == 'cuda'
                and torch.cuda.is_available())
+        transpose = not pin
+        if n_ids == 1:
+            b0 = ids[0]
+            raw = self._read_padded_raw(b0, pin, transpose)
+            yield self._filtered_from_raw(raw, ops, b0, skip_preproc)
+            return
         with ThreadPoolExecutor(max_workers=1) as executor:
-            future = executor.submit(self._read_padded_raw, 0, pin)
-            for ibatch in range(n_batches):
+            future = executor.submit(self._read_padded_raw, ids[0], pin, transpose)
+            for idx_pos in range(n_ids):
+                ibatch = ids[idx_pos]
                 raw = future.result()
-                if ibatch + 1 < n_batches:
+                if idx_pos + 1 < n_ids:
                     future = executor.submit(self._read_padded_raw,
-                                             ibatch + 1, pin)
+                                             ids[idx_pos + 1], pin, transpose)
                 yield self._filtered_from_raw(raw, ops, ibatch, skip_preproc)
 
     def padded_batch_to_torch(self, ibatch, return_inds=False):
         """ read batches from file """
-        X, inds = self._padded_to_torch(*self._read_padded_raw(ibatch))
+        use_gpu_t = (torch.device(self.device).type == 'cuda'
+                     and torch.cuda.is_available())
+        X, inds = self._padded_to_torch(
+            *self._read_padded_raw(ibatch, pin=False, transpose=not use_gpu_t))
         if return_inds:
             return X, inds
         else:
@@ -1295,8 +1407,14 @@ class BinaryFiltered(BinaryRWFile):
         # padded_batch_to_torch path could use sub_, but __getitem__ cannot.
         X = X - X.mean(1, keepdim=True)
         if self.do_CAR:
-            # remove the mean of each channel, and the median across channels
-            X = X - torch.median(X, 0)[0]
+            # remove the mean of each channel, and the median across channels.
+            # On CUDA, median along non-contiguous dim 0 is strided (~2.2x slower
+            # on NP1); transposing to contiguous (T, C) and taking dim 1 returns
+            # the bit-identical lower-median element.
+            if X.is_cuda and X.shape[0] <= 1024 and X.shape[1] >= 1024:
+                X = X - torch.median(X.T.contiguous(), 1)[0]
+            else:
+                X = X - torch.median(X, 0)[0]
     
         if skip_preproc:
             return X

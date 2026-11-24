@@ -235,10 +235,12 @@ def get_whitening_matrix(f, xc, yc, nskip=25, nrange=32):
     # On single-batch fixtures that made the range empty and divided by k==0.
     # Use at least batch 0; when n_batches>1 keep the same upper bound as before.
     n_scan = max(1, int(f.n_batches) - 1)
-    for j in range(0, n_scan, nskip):
-        # load data with high-pass filtering (see the Binary file class)
-        X = f.padded_batch_to_torch(j)
-
+    batch_ids = list(range(0, n_scan, nskip))
+    if getattr(f, '_iter_batches_supports_ids', False):
+        batches = f.iter_batches(batch_ids=batch_ids)
+    else:
+        batches = (f.padded_batch_to_torch(j) for j in batch_ids)
+    for X in batches:
         # remove padding
         X = X[:, f.nt : -f.nt]
 

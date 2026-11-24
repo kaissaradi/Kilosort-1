@@ -320,11 +320,16 @@ def _clips(ops, bfile, times, chans, device):
             for b, s0, s1 in zip(ub, starts, ends):
                 by_batch.setdefault(int(b), []).append((k, xy_s[s0:s1], c_t))
     out = [[] for _ in reqs]
-    for b in sorted(by_batch.keys()):
-        X = bfile.padded_batch_to_torch(int(b), ops)
-        for k, sel, c_t in by_batch[b]:
-            t = torch.as_tensor(sel, device=device)
-            out[k].append(X[c_t][:, t.unsqueeze(1) + tw].permute(1, 0, 2).cpu().numpy())
+    sorted_b = sorted(by_batch.keys())
+    if sorted_b:
+        if getattr(bfile, '_iter_batches_supports_ids', False):
+            batch_iter = zip(sorted_b, bfile.iter_batches(ops, batch_ids=sorted_b))
+        else:
+            batch_iter = ((b, bfile.padded_batch_to_torch(int(b), ops)) for b in sorted_b)
+        for b, X in batch_iter:
+            for k, sel, c_t in by_batch[b]:
+                t = torch.as_tensor(sel, device=device)
+                out[k].append(X[c_t][:, t.unsqueeze(1) + tw].permute(1, 0, 2).cpu().numpy())
     C = [len(r[2]) for r in reqs]
     return [np.concatenate(o) if o else np.zeros((0, C[k], nt), np.float32) for k, o in enumerate(out)]
 
