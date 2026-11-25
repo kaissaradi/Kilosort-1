@@ -358,3 +358,72 @@ def test_nbr_ready_keyed_on_nt0(fresh_nbr):
     assert fused_peaks.nbr_ready(As, iC2_flat, NC2, NT_, NT0)
     assert not fused_peaks.nbr_ready(As, iC2_flat, NC2, NT_, NT0 + 1)
     assert not fused_peaks.nbr_ready(As, iC2_flat, NC2, NT_ + 1, NT0)
+
+
+@pytest.fixture
+def fresh_peaks_nbr():
+    saved = (fused_peaks._PEAKS_NBR_CHOICE, fused_peaks._PEAKS_NBR_SIG,
+             fused_peaks._NBR_CHOICE, fused_peaks._NBR_SIG)
+    fused_peaks._PEAKS_NBR_CHOICE = None
+    fused_peaks._PEAKS_NBR_SIG = None
+    fused_peaks._NBR_CHOICE = None
+    fused_peaks._NBR_SIG = None
+    yield
+    (fused_peaks._PEAKS_NBR_CHOICE, fused_peaks._PEAKS_NBR_SIG,
+     fused_peaks._NBR_CHOICE, fused_peaks._NBR_SIG) = saved
+
+
+@pytest.mark.parametrize('seed,quantize,th', [(60, False, 0.8), (61, True, 1.0),
+                                              (62, False, 2.5), (63, False, 1e9)])
+def test_peaks_nbr_equals_stock_nonzero(fresh_peaks_nbr, seed, quantize, th):
+    As, Amaxs, iC2_flat = nbr_problem(seed, quantize=quantize)
+    ref = stock(As, Amaxs, NT_, NT0, th).nonzero()
+    for cfg in fused_peaks._PEAKS_NBR_CONFIGS:
+        P = torch.empty_like(As)
+        xy = fused_peaks._run_peaks_nbr(
+            As, P, iC2_flat, NC2, NT_, NT0, th, cfg, scratch={})
+        assert torch.equal(xy, ref), f'cfg {cfg}: {xy.shape} vs {ref.shape}'
+
+
+def test_peaks_nbr_buffer_overflow_grows_without_truncation(fresh_peaks_nbr):
+    """If a batch has more peaks than the initial compact buffer, it must grow
+    and re-extract so zero peaks are ever dropped."""
+    As, Amaxs, iC2_flat = nbr_problem(64, quantize=False)
+    ref = stock(As, Amaxs, NT_, NT0, 0.1).nonzero()
+    assert len(ref) > 32
+    scratch = {
+        '_peaks_buf': (
+            torch.empty((8,), dtype=torch.int32, device=As.device),
+            torch.empty((8,), dtype=torch.int32, device=As.device),
+            torch.empty((1,), dtype=torch.int32, device=As.device),
+        )
+    }
+    xy = fused_peaks.try_peaks_nbr(
+        As, Amaxs, iC2_flat, NC2, NT_, NT0, 0.1, scratch=scratch)
+    assert xy is not None and torch.equal(xy, ref)
+    assert scratch['_peaks_buf'][0].numel() >= len(ref)
+
+
+def test_try_peaks_nbr_gate_sets_nbr_ready_and_skips_amaxs(fresh_peaks_nbr):
+    As, Amaxs, iC2_flat = nbr_problem(65)
+    assert not fused_peaks.nbr_ready(As, iC2_flat, NC2, NT_, NT0)
+    scratch = {}
+    got = fused_peaks.try_peaks_nbr(
+        As, Amaxs, iC2_flat, NC2, NT_, NT0, 0.8, scratch=scratch)
+    assert got is not None
+    assert torch.equal(got, stock(As, Amaxs, NT_, NT0, 0.8).nonzero())
+    assert fused_peaks.nbr_ready(As, iC2_flat, NC2, NT_, NT0)
+    As2, Amaxs2, iC2_2 = nbr_problem(66)
+    ref2 = stock(As2, Amaxs2, NT_, NT0, 0.8).nonzero()
+    garbage = torch.full_like(As2, float('nan'))
+    got2 = fused_peaks.try_peaks_nbr(
+        As2, garbage, iC2_2, NC2, NT_, NT0, 0.8, scratch=scratch)
+    assert torch.equal(got2, ref2)
+
+
+def test_try_peaks_nbr_env_switch(fresh_peaks_nbr, monkeypatch):
+    monkeypatch.setenv('KILOSORT_NO_FUSED_PEAKS', '1')
+    As, Amaxs, iC2_flat = nbr_problem(67)
+    assert fused_peaks.try_peaks_nbr(
+        As, Amaxs, iC2_flat, NC2, NT_, NT0, 0.8) is None
+    assert not fused_peaks.nbr_ready(As, iC2_flat, NC2, NT_, NT0)

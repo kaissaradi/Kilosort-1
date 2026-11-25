@@ -198,10 +198,11 @@ def run(ops, bfile, device=torch.device('cuda'), progress_bar=None,
         logger.info('nblocks = 0, skipping drift correction')
         return ops, None
     
-    # the first step is to extract all spikes using the universal templates
+    # the first step is to extract all spikes using the universal templates.
+    # Drift alignment only uses st (depth, amplitude, batch), so skip tF.
     st, _, ops  = spikedetect.run(
         ops, bfile, device=device, progress_bar=progress_bar,
-        clear_cache=clear_cache, verbose=verbose
+        clear_cache=clear_cache, verbose=verbose, compute_features=False
         )
 
     # spikes are binned by amplitude and y-position to construct a "fingerprint" for each batch

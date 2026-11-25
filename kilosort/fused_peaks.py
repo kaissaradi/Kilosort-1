@@ -133,29 +133,132 @@ if _HAVE_TRITON:
         tl.store(P_ptr + base + cols, m, mask=valid)
 
     @triton.jit
+    def _max_op(a, b):
+        return tl.maximum(a, b)
+
+    @triton.jit
+    def _time_pool_vanherk_kernel(
+            As_ptr, P_ptr, s_row, NT, nt, nt0,
+            WIN: tl.constexpr, W_P: tl.constexpr, B_SEG: tl.constexpr):
+        """Exact O(1)-per-element sliding max over [m - nt0, m + nt0] via
+        Van Herk / Gil-Werman prefix-suffix scans.
+
+        Each segment s covers outputs m = (seg0 + s)*WIN + k for k in [0, WIN)
+        around midpoint MID = (seg0 + s)*WIN + nt0:
+          - Left  [m - nt0 .. MID] = suffix_max(Aaz[MID - (WIN-1) .. MID])[k]
+          - Right [MID .. m + nt0] = prefix_max(Aaz[MID .. MID + (WIN-1)])[k]
+        Exact bit-for-bit match to _time_pool_kernel (max is associative and
+        exact; zeroed edges < nt / >= NT-nt and -inf OOB padding are identical).
+        """
+        r = tl.program_id(0)
+        seg0 = tl.program_id(1) * B_SEG
+        base = r.to(tl.int64) * s_row
+
+        s = tl.arange(0, B_SEG)[:, None]
+        k = tl.arange(0, W_P)[None, :]
+        valid_k = k < WIN
+        out_c = (seg0 + s) * WIN + k
+
+        c_l = out_c - nt0
+        inb_l = valid_k & (c_l >= 0) & (c_l < NT)
+        vl = tl.load(As_ptr + base + c_l, mask=inb_l, other=float('-inf'))
+        edge_l = (c_l < nt) | (c_l >= NT - nt)
+        vl = tl.where(inb_l & edge_l, 0.0, vl)
+        vl = tl.where(valid_k, vl, float('-inf'))
+        suf = tl.associative_scan(vl, axis=1, combine_fn=_max_op, reverse=True)
+
+        c_r = out_c + nt0
+        inb_r = valid_k & (c_r >= 0) & (c_r < NT)
+        vr = tl.load(As_ptr + base + c_r, mask=inb_r, other=float('-inf'))
+        edge_r = (c_r < nt) | (c_r >= NT - nt)
+        vr = tl.where(inb_r & edge_r, 0.0, vr)
+        vr = tl.where(valid_k, vr, float('-inf'))
+        pre = tl.associative_scan(vr, axis=1, combine_fn=_max_op, reverse=False)
+
+        res = tl.maximum(suf, pre)
+        tl.store(P_ptr + base + out_c, res, mask=valid_k & (out_c < NT))
+
+    @triton.jit
     def _nbr_mask_kernel(As_ptr, P_ptr, iC2_ptr, out_ptr, s_row, NT, Nfilt, Th,
                          NC2: tl.constexpr, BLOCK_C: tl.constexpr):
         """mask[k, m] = (As[k,m] > Th) & (As[k,m] == max_p P[iC2[p,k], m]).
 
-        A block with no As > Th stores False without reading P: the mask is
-        False there whatever the max is (same short-circuit as above)."""
+        Short-circuits blocks with no As > Th and exits the neighbour loop
+        early once every candidate in the block is strictly beaten (P > a)."""
         k = tl.program_id(0)
         cols = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
         valid = cols < NT
         rbase = k.to(tl.int64) * s_row
         a = tl.load(As_ptr + rbase + cols, mask=valid, other=0.0)
-        hot = (a > Th) & valid
-        if tl.sum(hot.to(tl.int32)) == 0:
+        alive = (a > Th) & valid
+        if tl.sum(alive.to(tl.int32)) == 0:
             tl.store(out_ptr + rbase + cols, tl.zeros((BLOCK_C,), tl.int8),
                      mask=valid)
         else:
-            acc = tl.full((BLOCK_C,), float('-inf'), tl.float32)
-            for p in range(NC2):
-                c = tl.load(iC2_ptr + p * Nfilt + k).to(tl.int64)
-                acc = tl.maximum(acc, tl.load(P_ptr + c * s_row + cols,
-                                              mask=valid, other=float('-inf')))
-            res = (acc == a) & hot
-            tl.store(out_ptr + rbase + cols, res.to(tl.int8), mask=valid)
+            c0 = tl.load(iC2_ptr + k).to(tl.int64)
+            acc = tl.load(P_ptr + c0 * s_row + cols, mask=valid,
+                          other=float('-inf'))
+            alive = alive & (acc <= a)
+            if tl.sum(alive.to(tl.int32)) == 0:
+                tl.store(out_ptr + rbase + cols, tl.zeros((BLOCK_C,), tl.int8),
+                         mask=valid)
+            else:
+                p = 1
+                while p < NC2:
+                    for _ in tl.static_range(4):
+                        if p < NC2:
+                            c = tl.load(iC2_ptr + p * Nfilt + k).to(tl.int64)
+                            v = tl.load(P_ptr + c * s_row + cols, mask=valid,
+                                        other=float('-inf'))
+                            acc = tl.maximum(acc, v)
+                            p += 1
+                    alive = alive & (acc <= a)
+                    if tl.sum(alive.to(tl.int32)) == 0:
+                        p = NC2
+                res = (acc == a) & alive
+                tl.store(out_ptr + rbase + cols, res.to(tl.int8), mask=valid)
+
+    @triton.jit
+    def _nbr_peaks_compact_kernel(
+            As_ptr, P_ptr, iC2_ptr, out_k_ptr, out_c_ptr, count_ptr, max_peaks,
+            s_row, NT, Nfilt, Th,
+            NC2: tl.constexpr, BLOCK_C: tl.constexpr):
+        """Same exact peak condition as _nbr_mask_kernel, but appends winning
+        (k, col) coordinates directly to a compact buffer via atomic counter,
+        skipping the full (Nfilt, NT) bool mask write and nonzero() scan."""
+        k = tl.program_id(0)
+        cols = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
+        valid = cols < NT
+        rbase = k.to(tl.int64) * s_row
+        a = tl.load(As_ptr + rbase + cols, mask=valid, other=0.0)
+        alive = (a > Th) & valid
+        if tl.sum(alive.to(tl.int32)) != 0:
+            c0 = tl.load(iC2_ptr + k).to(tl.int64)
+            acc = tl.load(P_ptr + c0 * s_row + cols, mask=valid,
+                          other=float('-inf'))
+            alive = alive & (acc <= a)
+            if tl.sum(alive.to(tl.int32)) != 0:
+                p = 1
+                while p < NC2:
+                    for _ in tl.static_range(4):
+                        if p < NC2:
+                            c = tl.load(iC2_ptr + p * Nfilt + k).to(tl.int64)
+                            v = tl.load(P_ptr + c * s_row + cols, mask=valid,
+                                        other=float('-inf'))
+                            acc = tl.maximum(acc, v)
+                            p += 1
+                    alive = alive & (acc <= a)
+                    if tl.sum(alive.to(tl.int32)) == 0:
+                        p = NC2
+                res = (acc == a) & alive
+                n_hit = tl.sum(res.to(tl.int32))
+                if n_hit > 0:
+                    pos = tl.cumsum(res.to(tl.int32), axis=0) - 1
+                    base_idx = tl.atomic_add(count_ptr, n_hit)
+                    slot = base_idx + pos
+                    store_m = res & (slot < max_peaks)
+                    tl.store(out_k_ptr + slot, k.to(tl.int32), mask=store_m)
+                    tl.store(out_c_ptr + slot, cols.to(tl.int32), mask=store_m)
 
 
 def _run(As, Amaxs, out, nt, nt0, Th, cfg):
@@ -300,6 +403,12 @@ _NBR_CONFIGS = (((1024, 4), (64, 1)), ((512, 4), (64, 2)),
 _NBR_CHOICE = None
 _NBR_SIG = None
 
+# ((vanherk B_SEG, warps), (compact BLOCK_C, warps)), preference order.
+_PEAKS_NBR_CONFIGS = (((16, 4), (128, 2)), ((8, 4), (128, 2)),
+                      ((8, 4), (64, 1)))
+_PEAKS_NBR_CHOICE = None
+_PEAKS_NBR_SIG = None
+
 
 def _nbr_signature(As, iC2_flat, nC2, nt, nt0):
     # nt0 sets the constexpr WIN, so another nt0 is another compiled kernel.
@@ -309,6 +418,8 @@ def _nbr_signature(As, iC2_flat, nC2, nt, nt0):
 
 def _nbr_eligible(As, Amaxs, iC2_flat, nC2):
     if not _eligible(As, Amaxs):
+        return False
+    if int(nC2) < 1:
         return False
     if iC2_flat.device != As.device or iC2_flat.dim() != 1:
         return False
@@ -323,21 +434,134 @@ def _nbr_eligible(As, Amaxs, iC2_flat, nC2):
 
 
 def nbr_ready(As, iC2_flat, nC2, nt, nt0):
-    """True once try_mask_nbr is validated for inputs like these. Only then
-    may the caller leave Amaxs unfilled."""
-    return (_NBR_CHOICE not in (None, False)
-            and _NBR_SIG == _nbr_signature(As, iC2_flat, nC2, nt, nt0))
+    """True once try_peaks_nbr or try_mask_nbr is validated for inputs like
+    these. Only then may the caller leave Amaxs unfilled."""
+    sig = _nbr_signature(As, iC2_flat, nC2, nt, nt0)
+    return ((_PEAKS_NBR_CHOICE not in (None, False) and _PEAKS_NBR_SIG == sig)
+            or (_NBR_CHOICE not in (None, False) and _NBR_SIG == sig))
+
+
+def _run_time_pool(As, P, nt, nt0, pc, pw, use_vanherk=True):
+    Nfilt, NT = As.shape
+    win = 2 * nt0 + 1
+    w_p = triton.next_power_of_2(win)
+    if use_vanherk and w_p <= 1024:
+        # When called from _run_nbr, pc is BLOCK_C (256..1024); map to B_SEG.
+        # When called from _run_peaks_nbr, pc is already B_SEG (8..16).
+        b_seg = pc if pc <= 32 else max(4, min(16, pc // 64))
+        n_segs = triton.cdiv(NT, win)
+        _time_pool_vanherk_kernel[(Nfilt, triton.cdiv(n_segs, b_seg))](
+            As, P, As.stride(0), NT, nt, nt0,
+            WIN=win, W_P=w_p, B_SEG=b_seg, num_warps=pw)
+    else:
+        _time_pool_kernel[(Nfilt, triton.cdiv(NT, pc))](
+            As, P, As.stride(0), NT, nt, nt0, BLOCK_C=pc, WIN=win,
+            num_warps=pw)
 
 
 def _run_nbr(As, P, out, iC2_flat, nC2, nt, nt0, Th, cfg):
     (pc, pw), (mc, mw) = cfg
     Nfilt, NT = As.shape
-    _time_pool_kernel[(Nfilt, triton.cdiv(NT, pc))](
-        As, P, As.stride(0), NT, nt, nt0, BLOCK_C=pc, WIN=2 * nt0 + 1,
-        num_warps=pw)
+    _run_time_pool(As, P, nt, nt0, pc, pw, use_vanherk=True)
     _nbr_mask_kernel[(Nfilt, triton.cdiv(NT, mc))](
         As, P, iC2_flat, out, As.stride(0), NT, Nfilt, float(Th),
         NC2=int(nC2), BLOCK_C=mc, num_warps=mw)
+
+
+def _get_peak_buffers(device, scratch, min_cap=65536):
+    if scratch is not None:
+        bufs = scratch.get('_peaks_buf')
+        if (bufs is not None and bufs[0].device == device
+                and bufs[0].numel() >= min_cap):
+            return bufs
+    cap = max(65536, int(min_cap))
+    bufs = (
+        torch.empty((cap,), dtype=torch.int32, device=device),
+        torch.empty((cap,), dtype=torch.int32, device=device),
+        torch.empty((1,), dtype=torch.int32, device=device),
+    )
+    if scratch is not None:
+        scratch['_peaks_buf'] = bufs
+    return bufs
+
+
+def _run_peaks_nbr(As, P, iC2_flat, nC2, nt, nt0, Th, cfg, scratch=None):
+    """Van Herk time-pool + early-exit compact atomic peak extraction, sorted
+    into exact row-major (k, col) order identical to mask.nonzero()."""
+    (b_seg, pw), (mc, mw) = cfg
+    Nfilt, NT = As.shape
+    _run_time_pool(As, P, nt, nt0, b_seg, pw, use_vanherk=True)
+    out_k, out_c, cnt = _get_peak_buffers(As.device, scratch)
+    grid = (Nfilt, triton.cdiv(NT, mc))
+    while True:
+        max_peaks = out_k.numel()
+        cnt.zero_()
+        _nbr_peaks_compact_kernel[grid](
+            As, P, iC2_flat, out_k, out_c, cnt, max_peaks,
+            As.stride(0), NT, Nfilt, float(Th),
+            NC2=int(nC2), BLOCK_C=mc, num_warps=mw)
+        n = int(cnt.item())
+        if n <= max_peaks:
+            break
+        # Overflow on an unusually dense batch: grow buffer and re-extract.
+        out_k, out_c, cnt = _get_peak_buffers(
+            As.device, scratch, min_cap=max(n, max_peaks * 2))
+    if n == 0:
+        return torch.empty((0, 2), dtype=torch.int64, device=As.device)
+    ks = out_k[:n].to(torch.int64)
+    cs = out_c[:n].to(torch.int64)
+    order = torch.argsort(ks * NT + cs)
+    return torch.stack((ks[order], cs[order]), dim=1)
+
+
+def try_peaks_nbr(As, Amaxs, iC2_flat, nC2, nt, nt0, Th, scratch=None):
+    """Return peak coordinates (nsp, 2) int64 directly from As alone, or None.
+
+    Produces the exact same tensor (values and row-major order) as
+    `try_mask_nbr(...).nonzero()` without materialising or scanning the full
+    (Nfilt, NT) bool mask. Validated against stock `_stock_mask(...).nonzero()`
+    on the first call for each input signature.
+    """
+    global _PEAKS_NBR_CHOICE, _PEAKS_NBR_SIG
+
+    sig = _nbr_signature(As, iC2_flat, nC2, nt, nt0)
+    if sig != _PEAKS_NBR_SIG:
+        _PEAKS_NBR_CHOICE = None
+        _PEAKS_NBR_SIG = sig
+    if _PEAKS_NBR_CHOICE is False:
+        return None
+    if _PEAKS_NBR_CHOICE is not None:
+        return _run_peaks_nbr(
+            As, Amaxs, iC2_flat, nC2, nt, nt0, Th, _PEAKS_NBR_CHOICE,
+            scratch=scratch)
+    if (not _HAVE_TRITON or os.environ.get('KILOSORT_NO_FUSED_PEAKS')
+            or not _nbr_eligible(As, Amaxs, iC2_flat, nC2)):
+        _PEAKS_NBR_CHOICE = False
+        return None
+
+    ref = _stock_mask(As, Amaxs, nt, nt0, Th).nonzero()
+    P = torch.empty_like(As)
+    for cfg in _PEAKS_NBR_CONFIGS:
+        try:
+            xy = _run_peaks_nbr(
+                As, P, iC2_flat, nC2, nt, nt0, Th, cfg, scratch=scratch)
+            ok = torch.equal(xy, ref)
+        except Exception as e:
+            logger.debug(f'compact neighbour-last peaks config {cfg} failed: {e}')
+            continue
+        if not ok:
+            logger.debug(f'compact neighbour-last peaks config {cfg} not identical')
+            continue
+        _PEAKS_NBR_CHOICE = cfg
+        logger.info(
+            f'compact neighbour-last peaks enabled: identical to stock peak '
+            f'selection on the first batch ({As.numel():,} elements, '
+            f'{len(ref):,} peaks), config {cfg}')
+        return xy
+    _PEAKS_NBR_CHOICE = False
+    logger.info('compact neighbour-last peaks disabled: no identical config '
+                'on this device; falling back to mask path')
+    return None
 
 
 def try_mask_nbr(As, Amaxs, iC2_flat, nC2, nt, nt0, Th):

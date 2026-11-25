@@ -448,28 +448,22 @@ def template_match(X, ops, iC, iC2, weigh, device=torch.device('cuda'),
         stock_fill()
 
     # Peak selection, neighbour max taken last (see fused_peaks.py): pool As
-    # in time, then take the max over the nC2 neighbours only in blocks that
-    # hold a candidate. Max is exact and order-free, so this is the same
-    # mask; try_mask_nbr checks the whole mask against the stock statements on
-    # the first batch and returns None if it does not match exactly.
-    mask = fused_peaks.try_mask_nbr(As, Amaxs, iC2_flat, nC2, nt, nt0,
-                                    ops['Th_universal'])
-    # Fused peak selection: one kernel for the edge zeroing, the sliding max,
-    # both comparisons and the and. Same selection, ~1/3 the traffic and a
-    # short-circuit that skips the window max for blocks with no candidate --
-    # 7.2x on this tail. It contains no floating-point arithmetic (max is a
-    # selection; ==, > and & are exact), so unlike the fused detect body there
-    # is no accumulation order to reproduce. try_mask still checks the whole
-    # result against the stock statements on the first batch of every sort and
-    # returns None for the rest of the run if it does not match exactly.
-    if mask is None:
-        mask = fused_peaks.try_mask(As, Amaxs, nt, nt0, ops['Th_universal'])
-    if mask is None:
-        Amaxs[:,:nt] = 0
-        Amaxs[:,-nt:] = 0
-        Amaxs  = max_pool1d(Amaxs.unsqueeze(0), (2*nt0+1), stride = 1, padding = nt0).squeeze(0)
-        mask = torch.logical_and(Amaxs==As, As > ops['Th_universal'])
-    xy = mask.nonzero()
+    # in time (Van Herk prefix/suffix), then take the max over the nC2
+    # neighbours only in blocks that hold a candidate, emitting compact (k, t)
+    # coordinates directly without materialising/scanning a full bool mask.
+    xy = fused_peaks.try_peaks_nbr(As, Amaxs, iC2_flat, nC2, nt, nt0,
+                                   ops['Th_universal'], scratch=scratch)
+    if xy is None:
+        mask = fused_peaks.try_mask_nbr(As, Amaxs, iC2_flat, nC2, nt, nt0,
+                                        ops['Th_universal'])
+        if mask is None:
+            mask = fused_peaks.try_mask(As, Amaxs, nt, nt0, ops['Th_universal'])
+        if mask is None:
+            Amaxs[:,:nt] = 0
+            Amaxs[:,-nt:] = 0
+            Amaxs  = max_pool1d(Amaxs.unsqueeze(0), (2*nt0+1), stride = 1, padding = nt0).squeeze(0)
+            mask = torch.logical_and(Amaxs==As, As > ops['Th_universal'])
+        xy = mask.nonzero()
     imax = imaxs[xy[:,0], xy[:,1]]
     amp = As[xy[:,0], xy[:,1]]
 
@@ -519,7 +513,7 @@ def yweighted(yc, iC, adist, xy, device=torch.device('cuda'), yc_t=None):
     return yct
 
 def run(ops, bfile, device=torch.device('cuda'), progress_bar=None,
-        clear_cache=False, verbose=False):        
+        clear_cache=False, verbose=False, compute_features=True):        
     sig = ops['settings']['min_template_size']
     nsizes = ops['settings']['template_sizes']
     nb = ops['Nbatches']
@@ -566,7 +560,8 @@ def run(ops, bfile, device=torch.device('cuda'), progress_bar=None,
 
     spike_capacity = get_spike_buffer_capacity(bfile.n_batches)
     st = np.empty((spike_capacity, 6), 'float64')
-    tF = np.empty((spike_capacity, nC, ops['settings']['n_pcs']), 'float32')
+    tF = (np.empty((spike_capacity, nC, ops['settings']['n_pcs']), 'float32')
+          if compute_features else None)
 
     k = 0
     nt = ops['nt']
@@ -613,13 +608,15 @@ def run(ops, bfile, device=torch.device('cuda'), progress_bar=None,
                 st2 = np.empty((new_cap, st.shape[1]), dtype=st.dtype)
                 st2[:k] = st[:k]
                 st = st2
-                tF2 = np.empty((new_cap,) + tF.shape[1:], dtype=tF.dtype)
-                tF2[:k] = tF[:k]
-                tF = tF2
+                if compute_features:
+                    tF2 = np.empty((new_cap,) + tF.shape[1:], dtype=tF.dtype)
+                    tF2[:k] = tF[:k]
+                    tF = tF2
 
-            xsub = X[iC[:,xy[:,:1]], xy[:,1:2] + tarange]
-            xfeat = xsub @ wPCA_T
-            tF[k:k+nsp] = xfeat.transpose(0,1).cpu().numpy()
+            if compute_features:
+                xsub = X[iC[:,xy[:,:1]], xy[:,1:2] + tarange]
+                xfeat = xsub @ wPCA_T
+                tF[k:k+nsp] = xfeat.transpose(0,1).cpu().numpy()
 
             t_shift = ibatch * bfile.batch_downsampling * (ops['batch_size']/ops['fs'])
             # Build all six columns on-device and move them in one transfer.
@@ -657,7 +654,8 @@ def run(ops, bfile, device=torch.device('cuda'), progress_bar=None,
         log_performance(logger, 'debug', f'Batch {ibatch} of {nb-1} ({100*(ibatch/nb):.1f}%)')
 
     st = st[:k]
-    tF = tF[:k]
+    if tF is not None:
+        tF = tF[:k]
     ops['iC'] = iC
     ops['iC2'] = iC2
     ops['weigh'] = weigh

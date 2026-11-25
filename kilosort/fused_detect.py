@@ -95,7 +95,8 @@ except Exception as _e:            # pragma: no cover - depends on install
 # The 'tile' configs stay as fallbacks. BLOCK_M=128/warps=4 is the one
 # verified at production shapes on the RTX 4000 Ada, and the unit tests' small
 # shapes reject it and land on (64, 2), so the ladder is exercised in practice.
-_CONFIGS = (('rows', 128, 1), ('rows', 256, 2), ('rows', 64, 1),
+_CONFIGS = (('rows2', 128, 1), ('rows2', 64, 1),
+            ('rows', 128, 1), ('rows', 256, 2), ('rows', 64, 1),
             ('tile', 128, 4), ('tile', 128, 2), ('tile', 64, 2),
             ('tile', 64, 4), ('tile', 256, 4), ('tile', 32, 2))
 
@@ -259,6 +260,63 @@ if _HAVE_TRITON:
                  (1 + bidx).to(tl.int32) * bsgn, mask=mask_m)
 
     @triton.jit
+    def _tm_rows_v2_kernel(
+            B_ptr, W_ptr, iC_ptr, Aa_ptr, Im_ptr,
+            NT,
+            sB0, sB1, sB2,
+            sW0, sW1, sW2,
+            siC0, siC1,
+            sA0, sA1,
+            NS: tl.constexpr, NS_P: tl.constexpr, NK: tl.constexpr,
+            NC: tl.constexpr, BLOCK_M: tl.constexpr):
+        """Lower-register variant of _tm_rows_kernel: collapses the per-size
+        (NS_P, BLOCK_M) running-max state into 1D (BLOCK_M,) tensors while
+        preserving exact smallest-(i*NK + l) tie-breaking and identical FMA
+        chains."""
+        k = tl.program_id(0)
+        offs_m = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+        mask_m = offs_m < NT
+        offs_i = tl.arange(0, NS_P)
+        i_mask = offs_i < NS
+        w_base = W_ptr + offs_i * sW0 + k * sW2
+        half = (NC + 1) // 2
+
+        best = tl.full((BLOCK_M,), -1.0, tl.float32)
+        best_il = tl.full((BLOCK_M,), NS_P * NK, tl.int32)
+        best_val = tl.zeros((BLOCK_M,), tl.float32)
+
+        for l in tl.static_range(NK):
+            acc0 = tl.zeros((NS_P, BLOCK_M), dtype=tl.float32)
+            acc1 = tl.zeros((NS_P, BLOCK_M), dtype=tl.float32)
+            for j in tl.static_range(NC):
+                c = tl.load(iC_ptr + j * siC0 + k * siC1)
+                b = tl.load(B_ptr + c * sB0 + l * sB1 + offs_m * sB2,
+                            mask=mask_m, other=0.0)
+                w = tl.load(w_base + j * sW1, mask=i_mask, other=0.0)
+                if j < half:
+                    acc0 = acc0 + w[:, None] * b[None, :]
+                else:
+                    acc1 = acc1 + w[:, None] * b[None, :]
+            acc = acc0 + acc1
+            aabs = tl.where(i_mask[:, None], tl.abs(acc), -1.0)
+            l_best = tl.max(aabs, axis=0)
+            l_i = tl.min(tl.where(aabs == l_best[None, :], offs_i[:, None],
+                                  NS_P), axis=0)
+            l_val = tl.sum(tl.where(offs_i[:, None] == l_i[None, :], acc, 0.0),
+                           axis=0)
+            l_il = l_i * NK + l
+            take = (l_best > best) | ((l_best == best) & (l_il < best_il))
+            best = tl.where(take, l_best, best)
+            best_il = tl.where(take, l_il, best_il)
+            best_val = tl.where(take, l_val, best_val)
+
+        bsgn = tl.where(best_val > 0, 1,
+                        tl.where(best_val < 0, -1, 0)).to(tl.int32)
+        tl.store(Aa_ptr + k * sA0 + offs_m * sA1, best, mask=mask_m)
+        tl.store(Im_ptr + k * sA0 + offs_m * sA1,
+                 (1 + best_il).to(tl.int32) * bsgn, mask=mask_m)
+
+    @triton.jit
     def _amax_kernel(Aa_ptr, iC2_ptr, Am_ptr, NT, Nfilt, sA0, sA1,
                      NC2: tl.constexpr, BLOCK_M: tl.constexpr):
         """Am[k,m] = max_p Aa[iC2[p,k], m].
@@ -305,7 +363,11 @@ def _run(B, weigh, iC, iC2_flat, nC2, Nfilt, As, imaxs, Amaxs, cfg,
             weigh.stride(0), weigh.stride(1), weigh.stride(2),
             iC.stride(0), iC.stride(1),
             As.stride(0), As.stride(1))
-    if kind == 'rows':
+    if kind == 'rows2':
+        _tm_rows_v2_kernel[grid](
+            *args, NS=ns, NS_P=_next_pow2(ns), NK=nk, NC=nC, BLOCK_M=block_m,
+            num_warps=num_warps, num_stages=1)
+    elif kind == 'rows':
         _tm_rows_kernel[grid](
             *args, NS=ns, NS_P=_next_pow2(ns), NK=nk, NC=nC, BLOCK_M=block_m,
             num_warps=num_warps, num_stages=1)
@@ -314,8 +376,8 @@ def _run(B, weigh, iC, iC2_flat, nC2, Nfilt, As, imaxs, Amaxs, cfg,
             *args, NK=nk, NC=nC, NIL=nil, NIL_P=_next_pow2(nil),
             BLOCK_M=block_m, num_warps=num_warps, num_stages=1)
     if need_amax:
-        amax_bm = 128 if kind == 'rows' else block_m
-        amax_w = 4 if kind == 'rows' else num_warps
+        amax_bm = 128 if kind in ('rows', 'rows2') else block_m
+        amax_w = 4 if kind in ('rows', 'rows2') else num_warps
         _amax_kernel[(Nfilt, triton.cdiv(NT, amax_bm))](
             As, iC2_flat, Amaxs, NT, Nfilt, As.stride(0), As.stride(1),
             NC2=nC2, BLOCK_M=amax_bm, num_warps=amax_w, num_stages=1)
@@ -358,7 +420,7 @@ def _configs_for(weigh, B):
     nk = B.shape[1]
     if nk * nC <= 256 and ns <= 16:
         return _CONFIGS
-    return tuple(c for c in _CONFIGS if c[0] != 'rows')
+    return tuple(c for c in _CONFIGS if c[0] not in ('rows', 'rows2'))
 
 
 def try_fill(B, weigh, iC, iC2_flat, nC2, Nfilt, As, imaxs, Amaxs, stock_fill,
