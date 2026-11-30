@@ -158,7 +158,8 @@ def peak_condition(raw, nt, Th2):
     global _CHOICE
 
     if _CHOICE is False or not _eligible(raw, nt):
-        if _CHOICE is None:
+        if _CHOICE is None and (not _HAVE_TRITON
+                                or os.environ.get('KILOSORT_NO_PEEL_COND')):
             _CHOICE = False
             if not _HAVE_TRITON:
                 logger.info(f'fused peel cond unavailable '

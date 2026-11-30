@@ -151,3 +151,36 @@ def test_short_input_falls_back():
     ref_cmax, ref_mask = stock(raw.clone(), NT, 64.0)
     cmax, mask = fused_peel_cond.peak_condition(raw, NT, 64.0)
     assert bit_eq(cmax, ref_cmax) and torch.equal(mask, ref_mask)
+
+
+def test_ineligible_cpu_call_does_not_poison_choice():
+    """An ineligible CPU call must not latch _CHOICE = False for subsequent GPU calls."""
+    from kilosort import fused_peel, fused_peel_cond, fused_peel_store
+    saved_cond = fused_peel_cond._CHOICE
+    saved_store = fused_peel_store._CHOICE
+    saved_peel = fused_peel._CHOICE
+    try:
+        fused_peel_cond._CHOICE = None
+        raw = torch.randn(64, dtype=torch.float32)
+        fused_peel_cond.peak_condition(raw, nt=11, Th2=4.0)
+        assert fused_peel_cond._CHOICE is None
+
+        fused_peel_store._CHOICE = None
+        st = torch.zeros((4, 2), dtype=torch.int64)
+        amps = torch.zeros((4, 1), dtype=torch.float32)
+        th_amps = torch.zeros((4, 1), dtype=torch.float32)
+        iX = torch.tensor([[1], [2]], dtype=torch.int64)
+        imax = torch.zeros(10, dtype=torch.int64)
+        B = torch.ones((2, 10), dtype=torch.float32)
+        s = torch.ones(2, dtype=torch.float32)
+        cmax = torch.ones(10, dtype=torch.float32)
+        fused_peel_store.store_spikes(st, amps, th_amps, 0, iX, imax, B, s, cmax)
+        assert fused_peel_store._CHOICE is None
+
+        fused_peel._CHOICE = None
+        assert not fused_peel._eligible(B, B, B, B, iX)
+        assert fused_peel._CHOICE is None
+    finally:
+        fused_peel_cond._CHOICE = saved_cond
+        fused_peel_store._CHOICE = saved_store
+        fused_peel._CHOICE = saved_peel

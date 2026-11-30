@@ -153,7 +153,8 @@ def store_spikes(st, amps, th_amps, k, iX, imax, B, s, cmax):
 
     if _CHOICE is False or not _eligible(st, amps, th_amps, iX, imax, B, s,
                                          cmax):
-        if _CHOICE is None:
+        if _CHOICE is None and (not _HAVE_TRITON
+                                or os.environ.get('KILOSORT_NO_PEEL_STORE')):
             _CHOICE = False
             if not _HAVE_TRITON:
                 logger.info(f'fused peel store unavailable '

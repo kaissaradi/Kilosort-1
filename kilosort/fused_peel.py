@@ -411,7 +411,8 @@ def peel_subtract(Xres, B, iX, iY, amp, U_time, ctc, ctc_p, tiwave, trange,
     global _CHOICE, _LUT_CHOICE
 
     if _CHOICE is False or not _eligible(Xres, B, U_time, ctc, iX):
-        if _CHOICE is None:
+        if _CHOICE is None and (not _HAVE_TRITON
+                                or os.environ.get('KILOSORT_NO_FUSED_PEEL')):
             _CHOICE = False
             if not _HAVE_TRITON:
                 logger.info(f'fused peel unavailable (no triton: {_TRITON_ERR})')
