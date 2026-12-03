@@ -275,46 +275,16 @@ def _relabel_unassigned(iclust, unassigned, kn, nsub, nclust):
     return new, n_changed
 
 
-# Iterations at which the alternating-assignment loop's partition is captured
-# for KS4_CLUSTER_TRACE. The loop starts at `nclust` k-means++ seeds and
-# collapses; the final labels are 12.6% refractorily impossible and nothing
-# downstream can subdivide them, so the question is whether the collapse ever
-# passes through a partition that is finer AND cleaner on its way down.
-_SNAP_ITERS = (0, 1, 2, 3, 5, 7, 10, 15, 25, 50, 100)
-
-
 def cluster(Xd, iclust=None, kn=None, M=None, nskip=1, n_neigh=10, max_sub=25000,
             nclust=200, seed=1, niter=200, lam=0, device=torch.device('cuda'),
-            verbose=False, snapshots=None, relabel_unassigned=True):
-    # Numerically exact rewrite of the alternating-assignment loop:
-    # scatter_add_ into two preallocated float64 buffers replaces the per-call
-    # COO build/coalesce/densify (float64 matches the promotion stock gets
-    # from ki/kj being numpy doubles, so results are bit-identical), and the
-    # loop exits early once iclust reaches a fixed point -- the map
-    # iclust -> isub -> iclust is deterministic, so every later iteration is
-    # a no-op.
-    #
-    # relabel_unassigned: when the labels come from kmeans_plusplus, rows that
-    # no seed ever took are given their graph neighbours' label before the
-    # loop (see _relabel_unassigned); without it they share label 0 with seed
-    # 0's rows. iclust_init is returned AFTER that step. The check-only switch
-    # KILOSORT_NO_UNASSIGNED_RELABEL=1 restores the old labels.
+            verbose=False, relabel_unassigned=True):
+    """Alternating bipartite modularity clustering from k-means++ seeds."""
     if kn is None:
-        # kn: n_spikes by n_neigh with integer indices into the spike subset
-        #     used for neighbor-finding determined by nskip.
-        # M:  n_spikes by nsub, adjacency matrix representation of kn.
         kn, M = neigh_mat(
             Xd, nskip=nskip, n_neigh=n_neigh, max_sub=max_sub, device=device
         )
     elif M is None:
-        # neigh_mat returns kn and M together and Mstats needs M, so a caller
-        # that supplies precomputed neighbours must supply both. Without this
-        # the next line raised UnboundLocalError, which named neither the
-        # cause nor the fix. Upstream has the same hole; no in-tree caller
-        # passes kn, so this path has never run in production.
-        raise ValueError(
-            'cluster(kn=...) also needs M=..., the adjacency matrix that '
-            'neigh_mat returns alongside kn.')
+        raise ValueError('cluster(kn=...) also requires M=...')
     m, ki, kj = Mstats(M, device=device)
 
     if verbose:
@@ -325,7 +295,7 @@ def cluster(Xd, iclust=None, kn=None, M=None, nskip=1, n_neigh=10, max_sub=25000
     Xg = Xd.to(device)
     kn = torch.from_numpy(kn).to(device)
     n_spikes, n_neigh = kn.shape
-    nsub = M.shape[1]  # number of spikes in neighbor-finding subset
+    nsub = M.shape[1]
 
     if iclust is None:
         relabel = (relabel_unassigned and
@@ -339,50 +309,33 @@ def cluster(Xd, iclust=None, kn=None, M=None, nskip=1, n_neigh=10, max_sub=25000
             del unassigned
             _UNASSIGNED_STATS[0] += n_changed
         else:
-            iclust_init =  kmeans_plusplus(Xg, niter=nclust, seed=seed,
-                                           device=device, verbose=verbose)
+            iclust_init = kmeans_plusplus(Xg, niter=nclust, seed=seed,
+                                          device=device, verbose=verbose)
         _UNASSIGNED_STATS[1] += n_spikes
         iclust = iclust_init.clone()
     else:
         iclust_init = iclust.clone()
 
-    # Reused across all 2*niter assignments.
     bufS = torch.empty((nsub, nclust), dtype=torch.float64, device=device)
     bufN = torch.empty((n_spikes, nclust), dtype=torch.float64, device=device)
     ones_e = torch.ones(n_spikes * n_neigh, dtype=torch.float64, device=device)
     rows_off = torch.arange(n_spikes, device=device).unsqueeze(-1) * nclust
 
-    # m==0 (no edges): lam/m is undefined; disable the modularity penalty so
-    # assignments reduce to pure neighbor votes (and stay finite).
     use_lam = (lam > 0) and (float(m) != 0)
     scale = (lam / m) if use_lam else 0.0
     prev = None
-    # The exit test compares iclust against its value CHECK_EVERY iterations
-    # earlier, which detects any cycle of period p dividing CHECK_EVERY. That
-    # is exact as long as CHECK_EVERY divides niter: the sequence is periodic
-    # from the detection point on, and p divides the remaining iterations, so
-    # the value stock would land on at index niter is the one we already have.
     can_exit = (niter % CHECK_EVERY == 0)
 
     for t in range(niter):
-        # given iclust, reassign isub (rows are subset nodes, cols clusters)
         idxS = (kn * nclust + iclust.unsqueeze(-1)).flatten()
         kN = torch.bincount(iclust, minlength=nclust).double() if use_lam else None
-        _counts_into(bufS, idxS, ones_e,
-                     kj if use_lam else None, kN, scale)
+        _counts_into(bufS, idxS, ones_e, kj if use_lam else None, kN, scale)
         isub = torch.argmax(bufS, 1)
 
-        # given isub, reassign iclust (rows are spikes, cols clusters)
         idxN = (rows_off + isub[kn]).flatten()
         kN = torch.bincount(isub, minlength=nclust).double() if use_lam else None
-        _counts_into(bufN, idxN, ones_e,
-                     ki if use_lam else None, kN, scale)
+        _counts_into(bufN, idxN, ones_e, ki if use_lam else None, kN, scale)
         iclust = torch.argmax(bufN, 1)
-
-        if snapshots is not None and t in _SNAP_ITERS:
-            snapshots.append(
-                (t, torch.unique(iclust, return_inverse=True)[1].cpu().numpy())
-            )
 
         if can_exit and (t + 1) % CHECK_EVERY == 0:
             if prev is not None and torch.equal(prev, iclust):
@@ -614,18 +567,10 @@ def subsample_idx(n1, n2):
 def xy_templates(ops):
     iU = ops['iU'].cpu().numpy()
     iC = ops['iCC'][:, ops['iU']]
-    # Normal templates use iU as physical-channel indices.  Residual
-    # templates append virtual iCC columns, so their iU values are no longer
-    # valid indices into xc/yc; registration stores the corresponding centers
-    # explicitly in _template_xy.
-    if '_template_xy' in ops:
-        xy = torch.as_tensor(ops['_template_xy'], dtype=torch.float64)
-    else:
-        xcup, ycup = ops['xc'][iU], ops['yc'][iU]
-        xy = torch.from_numpy(np.vstack((xcup, ycup)))
+    xcup, ycup = ops['xc'][iU], ops['yc'][iU]
+    xy = torch.from_numpy(np.vstack((xcup, ycup)))
     if xy.shape[1] != iC.shape[1]:
         raise ValueError('template coordinates and channel maps have different counts')
-
     return xy, iC
 
 
@@ -690,58 +635,7 @@ def x_centers(ops):
 def y_centers(ops):
     ycup = ops['ycup']
     dmin = ops['dmin']
-
-    if os.environ.get('KS4_YCENTER_FIX', '') not in ('', '0'):
-        # Symmetric tiling of the ACTUAL span. See the bug note below: the stock
-        # grid anchors its first centre but not its last, which orphans the top
-        # electrode row on some geometries. Tile the span into the whole number
-        # of intervals closest to the requested 2*dmin spacing and take the
-        # midpoints -- no centre is ever off-array, both edge rows are treated
-        # alike, and the spacing stays within ~10% of 2*dmin.
-        ymin, ymax = float(ycup.min()), float(ycup.max())
-        span = ymax - ymin
-        if span <= 0:
-            return np.array([ymin])
-        n = max(1, int(round(span / (2*dmin))))
-        edges = np.linspace(ymin, ymax, n+1)
-        return 0.5*(edges[:-1] + edges[1:])
-
-    # BUG (measured 2026-08-18, ks4-validation): the first centre is pinned
-    # dmin-1 above the bottom of the array so the bottom tile straddles the edge
-    # correctly, but nothing anchors the LAST centre. It lands ~dmin-1 um off
-    # the array, and when the span is close to a whole number of 2*dmin tiles
-    # the top electrode row spills into a tile containing nothing but itself.
-    # On the 512-ch 30x60 um array (y -450..450) at dmin 90 the groups hold
-    # [3,3,3,3,3,1] electrode rows: row y=+450 is clustered alone against a
-    # centre 89 um off-array. Cells there are destroyed -- a six-arm dmin sweep
-    # on ratW10 lost 7 cells in total and ALL 7 sat on y=+450, 4 of the 8 cells
-    # on that row at dmin 90, while dmin 60 (which tiles 900 um exactly and
-    # orphans nothing) lost none. Varying dminx does not rescue them; only dmin
-    # does, which is what identifies the y grid as the cause.
-    #
-    # Note the stock TODO below does NOT fix this: subtracting dmin/2 shifts
-    # every centre but still leaves the last one unanchored and the top row
-    # alone. Set KS4_YCENTER_FIX=1 for the symmetric tiling above.
-    #
-    # BUT THE FIX DOES NOT RESCUE THE LOST CELLS, so the orphaned group is NOT
-    # the cause of the loss. A/B on ratW10 with KS4_YCENTER_FIX=1: at dmin 90
-    # the same four cells die (ids 67, 57, 51, 63, all on y=+450), and at dmin
-    # 75 the same one. Byte-different sorts, identical casualties. Giving row
-    # +450 a proper four-row group changes nothing, which points upstream of
-    # clustering entirely -- `spikedetect.template_centers` steps the universal
-    # template grid `yup` by dmin/2, so dmin halves template density in y before
-    # clustering runs, and an edge row has candidate templates on one side only.
-    # The grid fix is kept because it is correct on its own terms and because
-    # dmin 60 measured better with it (0.9755 vs 0.9698 spikes-in-good-units,
-    # 71 vs 69 clean, both 0 lost), but it must not be described as fixing the
-    # edge-cell loss.
-    #
-    # TODO: May want to add the -dmin/2 in the future to center these, but
-    #       this changes the results for testing so we need to wait until we can
-    #       check it with simulations.
-    centers = np.arange(ycup.min()+dmin-1, ycup.max()+dmin+1, 2*dmin)# - dmin/2
-
-    return centers
+    return np.arange(ycup.min() + dmin - 1, ycup.max() + dmin + 1, 2 * dmin)
 
 
 def get_nearest_centers(xy, xcent, ycent):
@@ -846,23 +740,8 @@ def run(ops, st, tF, mode='template', device=torch.device('cuda'),
     if os.environ.get('KILOSORT_NO_VETO_DEDUP'):
         refrac_veto_dup = 0.0
 
-    def _postprocess(Xd, iclust, iclust0, M, st0, snaps, iclust_init_np,
-                     igood, ichan):
-        """Tree build + split + relabel + templates for one center.
-
-        This runs on a worker thread while the main thread holds the GPU, so
-        it must not touch CUDA at all. `kmeans_plusplus` captures a CUDA graph
-        per center, and during a capture no other thread may issue a CUDA
-        call -- not even the allocator free that dropping the last reference
-        to a CUDA tensor triggers. Every argument here is a CPU tensor, a
-        numpy array, or a scipy matrix. Keep it that way, and keep
-        `log_performance` out: it reads `torch.cuda.memory_allocated`.
-        """
-        if snaps is not None:
-            swarmsplitter.write_trace_stats(st0, snaps, iclust)
-        if iclust_init_np is not None:
-            swarmsplitter.write_init_stats(st0, iclust, iclust_init_np)
-
+    def _postprocess(Xd, iclust, iclust0, M, st0, igood, ichan):
+        """Tree build + split + relabel + templates for one center (CPU-only)."""
         xtree, tstat, my_clus = hierarchical.maketree(M, iclust, iclust0)
         xtree, tstat = swarmsplitter.split(
             Xd.numpy(), xtree, tstat, iclust, my_clus, meta=st0,
@@ -872,16 +751,10 @@ def run(ops, st, tF, mode='template', device=torch.device('cuda'),
             refrac_veto_alpha=refrac_veto_alpha,
             refrac_veto_dup=refrac_veto_dup)
         iclust = swarmsplitter.new_clusters(iclust, my_clus, xtree, tstat)
-
-        if st0 is not None and os.environ.get('KS4_SPLIT_STATS'):
-            swarmsplitter.write_post_stats(st0, iclust)
-
         wall_part = mean_cluster_templates(Xd, iclust, ichan, Nchan, n_pcs)
-
         return iclust, igood, wall_part
 
     def _collect_pending(fut):
-        """Apply a completed _postprocess result to clu/nmax/wall_parts."""
         nonlocal nmax, Nfilt
         iclust_r, igood_r, wall_r = fut.result()
         clu[igood_r] = iclust_r + nmax
@@ -889,15 +762,7 @@ def run(ops, st, tF, mode='template', device=torch.device('cuda'),
         nmax += Nfilt
         wall_parts.append(wall_r)
 
-    # The split step of several centers runs at once on CPU threads while the
-    # main thread clusters the next centers on the GPU. Results are applied
-    # strictly in center order (a FIFO of futures), so clu / nmax / wall_parts
-    # come out exactly as in the serial loop. KS4_SPLIT_STATS and
-    # KS4_CLUSTER_TRACE append per-center rows from the worker, so with either
-    # on there is one worker and the rows keep their order.
-    n_workers = (1 if (os.environ.get('KS4_SPLIT_STATS')
-                       or os.environ.get('KS4_CLUSTER_TRACE'))
-                 else max(1, int(SPLIT_WORKERS)))
+    n_workers = max(1, int(SPLIT_WORKERS))
     cpu_pool = ThreadPoolExecutor(n_workers)
     pending = deque()
 
@@ -966,29 +831,13 @@ def run(ops, st, tF, mode='template', device=torch.device('cuda'),
                     pending.append(done)
                     _drain(n_workers)
                 else:
-                    if mode == 'template':
-                        st0 = st[igood,0]/ops['fs']
-                    else:
-                        st0 = None
-
-                    snaps = [] if (st0 is not None and
-                                   os.environ.get('KS4_CLUSTER_TRACE')) else None
+                    st0 = (st[igood, 0] / ops['fs']) if mode == 'template' else None
                     iclust, iclust0, M, iclust_init = cluster(
                         Xd, nskip=nskip, n_neigh=n_neigh, max_sub=max_sub,
                         lam=1, seed=seed, device=device, verbose=v,
-                        niter=CLUSTER_ITERS, snapshots=snaps
-                        )
-
-                    # iclust_init is on the GPU. The worker thread must never
-                    # hold it: dropping the last reference frees it through
-                    # the caching allocator, and that is a CUDA call. Read it
-                    # here, on the main thread, and only when it gets used.
-                    iclust_init_np = None
-                    if st0 is not None and os.environ.get('KS4_SPLIT_STATS'):
-                        iclust_init_np = (
-                            iclust_init.cpu().numpy()
-                            if hasattr(iclust_init, 'cpu')
-                            else np.asarray(iclust_init))
+                        niter=CLUSTER_ITERS,
+                    )
+                    # Drop GPU reference on the main thread before submitting CPU work.
                     iclust_init = None
 
                     if clear_cache:
@@ -1001,13 +850,8 @@ def run(ops, st, tF, mode='template', device=torch.device('cuda'),
                         if v:
                             log_performance(logger, header='clustering_qr after gc')
 
-                    # Earlier centers' split steps ran while get_data_cpu and
-                    # cluster held the GPU. Queue this one; apply the finished
-                    # ones in center order and wait only when more than
-                    # n_workers are queued.
                     pending.append(cpu_pool.submit(
-                        _postprocess, Xd, iclust, iclust0, M, st0,
-                        snaps, iclust_init_np, igood, ichan))
+                        _postprocess, Xd, iclust, iclust0, M, st0, igood, ichan))
                     _drain(n_workers)
                     if v:
                         # On the main thread: this reads CUDA memory stats.

@@ -176,26 +176,6 @@ def _align_rows(Xu_sub, chs_sub, plan):
     return Xa
 
 
-def _align_common_features(Xu_raw, chs_u, iCC):
-    """Align (n, nC, nPC) spike features onto the intersection of channels
-    covered by all major iU channels in this cluster (zero artificial padding).
-
-    Returns (Xa_3d, covered_mask) or (None, None) if fewer than MIN_COMMON_CHANS
-    overlap across major templates.
-    """
-    res = _common_channel_plan(chs_u, iCC, Xu_raw.shape[1])
-    if res is None:
-        return None, None
-    plan, covered = res
-    return _align_rows(Xu_raw, chs_u, plan), covered
-
-
-def _try_split_cluster(Xu_raw, chs_u, tu, iCC, wPCA, fs, rng):
-    """Test whether one cluster (materialised array) should split into two."""
-    idx_local = np.arange(Xu_raw.shape[0], dtype=np.int64)
-    return _try_split_cluster_indexed(Xu_raw, idx_local, chs_u, tu, iCC, wPCA, fs, rng)
-
-
 def _try_split_cluster_indexed(tF_cpu, idx_u, chs_u, tu, iCC, wPCA, fs, rng):
     """Test whether one cluster should split into two without copying full `tF_cpu[idx_u]`.
 
@@ -391,20 +371,6 @@ def _try_split_cluster_indexed(tF_cpu, idx_u, chs_u, tu, iCC, wPCA, fs, rng):
         dp=round(dp, 2), lwcos=round(lwcos, 3),
         obs=int(obs), exp=round(float(exp), 2), t_cos=round(t_cos, 2),
     )
-
-
-def _mean_wall_row(tF_h, chs_h, iCC, n_chan, n_pcs):
-    """Build one (n_chan, n_pcs) Wall row from spike features tF_h (n, nC, nPC)."""
-    W = np.zeros((n_chan, n_pcs), dtype=np.float32)
-    n = tF_h.shape[0]
-    if n == 0:
-        return W
-    uc = np.unique(chs_h)
-    for c_id in uc:
-        cm = (chs_h == c_id)
-        W[iCC[:, int(c_id)]] += tF_h[cm].sum(0)
-    W /= float(n)
-    return W
 
 
 def _mean_wall_row_indexed(tF_cpu, idx_h, chs_h, iCC, n_chan, n_pcs, chunk=PREDICT_CHUNK):

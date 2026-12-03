@@ -11,8 +11,10 @@ import numpy as np
 import torch
 
 import kilosort
-from kilosort import (preprocessing, datashift, template_matching, clustering_qr, 
-                      clustering_qr, io, spikedetect, CCG, PROBE_DIR)
+from kilosort import (
+    preprocessing, datashift, template_matching, clustering_qr,
+    io, spikedetect, CCG, PROBE_DIR,
+)
 from kilosort.parameters import DEFAULT_SETTINGS
 from kilosort.utils import (
     log_performance, log_cuda_details, probe_as_string, ops_as_string,
@@ -183,24 +185,6 @@ def run_kilosort(settings, probe=None, probe_name=None, filename=None,
     if torch_thread_lim is not None:
         torch.set_num_threads(torch_thread_lim)
 
-    # The two diagnostic figures are not free: measured over 33 sorts
-    # (tools/log_census.py), matplotlib is 11.4% of end-to-end wall clock, and
-    # none of it appears in `ops['runtime']`, so every speed number this repo
-    # has ever quoted silently excluded it. plot_spike_positions dominates --
-    # it hands `ax.scatter` one RGBA per spike (17.1M of them on a long
-    # recording) for a 9000x4200 px canvas, 126-149 s, against ~10 s for
-    # plot_diagnostics.
-    #
-    # Skipping cannot change a single output byte, and that is a property of
-    # the call order rather than a claim needing a test: both figures are drawn
-    # after `save_sorting` has already written the results to disk.
-    #
-    # Recoverability differs between the two, which is worth knowing before
-    # switching them off for a batch: `spike_positions.png` is regenerable
-    # from the saved `spike_positions.npy` at any time, but
-    # `diagnostics.png` is drawn from `Wall0`/`clu0`, first-pass
-    # intermediates that are never saved -- once skipped, it is gone for
-    # that sort.
     if save_plots is None:
         save_plots = not os.environ.get('KILOSORT_NO_PLOTS')
 
@@ -377,18 +361,6 @@ def _sort(filename, results_dir, probe, settings, data_dtype, device, do_CAR,
             )
 
         log_thread_count(logger)
-
-        # Residual re-clustering: detect spikes missed by the main sort
-        residual_Th = ops['settings'].get('residual_Th', 0)
-        if residual_Th > 0:
-            clu, Wall, st, tF = residual_recluster(
-                ops, bfile, Wall, clu, st, tF, device=device,
-                residual_Th=residual_Th, tic0=tic0,
-                progress_bar=progress_bar,
-                clear_cache=clear_cache, verbose=verbose_log,
-                )
-            st, clu, tF = template_matching.drop_spikes_outside_recording(
-                st, clu, tF, bfile.n_samples, 'residual recluster')
 
         # Units that the EI and the spike trains call one neuron (burst or
         # size splits, double detections). Axonal copies are labelled at export.
@@ -847,280 +819,18 @@ def compute_drift_correction(ops, device, tic0=np.nan, progress_bar=None,
     return ops, bfile, st
 
 
-def discover_templates(ops, bfile, Wall3, device=torch.device('cuda'),
-                       progress_bar=None, clear_cache=False, verbose=False,
-                       tic0=np.nan):
-    """Find new templates from the residual after first clustering.
-
-    Peels Wall3 from the raw data, runs universal detection on the residual,
-    clusters the new spikes, quality-filters them, and appends the surviving
-    templates to Wall3. Returns the augmented Wall3.
-    """
-    tic = time.time()
-    logger.info(' ')
-    logger.info('Template discovery from residual')
-    logger.info('-' * 40)
-
-    n_existing = Wall3.shape[0]
-
-    # Wall3 is (n_units, n_pcs, n_channels) — the format extract expects.
-    # extract_residual_spikes also expects this format.
-    st_res, tF_res = template_matching.extract_residual_spikes(
-        ops, bfile, Wall3, device=device, progress_bar=progress_bar,
-        residual_Th=ops['settings'].get('Th_universal', 8),
-    )
-
-    if len(st_res) == 0:
-        logger.info('No residual spikes found for template discovery.')
-        return Wall3
-
-
-    tF_res = torch.from_numpy(tF_res)
-    logger.info(f'{len(st_res)} residual spikes detected')
-
-    # Cluster the residual spikes
-    clu_res, Wall_res = clustering_qr.run(
-        ops, st_res, tF_res, mode='spikes', device=device,
-        progress_bar=progress_bar, clear_cache=clear_cache, verbose=verbose,
-    )
-    n_res = int(clu_res.max()) + 1
-    logger.info(f'{n_res} residual clusters found')
-
-    if n_res == 0:
-        return Wall3
-
-    # Quality filter: reject tiny clusters and those with bad refractory periods
-    fs = ops['fs']
-    acg_threshold = ops['settings']['acg_threshold']
-    ccg_threshold = ops['settings']['ccg_threshold']
-    isi_threshold = ops['settings'].get('isi_threshold', 0.0)
-    isi_min_spikes = ops['settings'].get('isi_min_spikes', 500)
-
-    keep = np.ones(n_res, dtype=bool)
-    for kid in range(n_res):
-        n_k = int((clu_res == kid).sum())
-        if n_k < 300:
-            keep[kid] = False
-
-    is_ref_res, _ = CCG.refract(
-        clu_res, st_res[:, 0], acg_threshold=acg_threshold,
-        ccg_threshold=ccg_threshold, isi_threshold=isi_threshold,
-        isi_min_spikes=isi_min_spikes,
-    )
-    for kid in range(n_res):
-        if kid < len(is_ref_res) and not is_ref_res[kid]:
-            keep[kid] = False
-
-    # Waveform SNR gate, after resolving each local feature slot to its
-    # physical probe channel.
-    snr = _aligned_cluster_feature_snr(ops, st_res, tF_res, clu_res)
-    keep &= snr >= 1.5
-
-    n_kept = int(keep.sum())
-    logger.info(f'{n_kept} new templates discovered, {n_res - n_kept} rejected')
-
-    if n_kept == 0:
-        return Wall3
-
-    # Align and postprocess the new templates, then append to Wall3.
-    # Wall_res is (n_res, n_channels, n_pcs) from clustering_qr.
-    # We need (n_kept, n_pcs, n_channels) to match Wall3.
-    Wall_new = Wall_res[keep].to(device)
-    Wall_new_aligned, _ = template_matching.align_U(
-        Wall_new, ops, device=device,
-    )
-    # align_U returns (n, n_pcs, n_channels) after the einsum path
-    Wall3_aug = torch.cat([Wall3, Wall_new_aligned], dim=0)
-
-    elapsed = time.time() - tic
-    total = time.time() - tic0
-    logger.info(f'Template set: {n_existing} -> {Wall3_aug.shape[0]} '
-                f'(+{n_kept}), in {elapsed:.2f}s; total {total:.2f}s')
-
-    return Wall3_aug
-
-
-def _aligned_cluster_feature_snr(ops, st, tF, clu):
-    """Compute feature SNR after placing local features on probe channels.
-
-    Universal-detection features are stored in nearest-channel order around
-    each detection template. Averaging those local slots directly mixes
-    different physical electrodes and can reject a consistent waveform.
-    """
-    clu = np.asarray(clu, dtype=np.int64)
-    if clu.size == 0:
-        return np.zeros(0, dtype=np.float64)
-    st = np.asarray(st)
-    iC = torch.as_tensor(ops['iC'], dtype=torch.long, device='cpu')
-    templates = st[:, 5].astype(np.int64, copy=False)
-    if templates.min() < 0 or templates.max() >= iC.shape[1]:
-        raise ValueError('residual detection template index is out of range')
-    channels = iC[:, torch.as_tensor(templates)].T.contiguous()
-    features = torch.as_tensor(tF, dtype=torch.float32, device='cpu')
-    if features.ndim != 3 or features.shape[:2] != channels.shape:
-        raise ValueError('residual features and channel map have incompatible shapes')
-
-    n_clusters = int(clu.max()) + 1
-    n_chan = int(ops['Nchan'])
-    n_pcs = int(features.shape[2])
-    flat_sum = torch.zeros((n_clusters * n_chan, n_pcs), dtype=torch.float32)
-    flat_sq = torch.zeros_like(flat_sum)
-    flat_count = torch.zeros(n_clusters * n_chan, dtype=torch.float32)
-    for lo in range(0, len(clu), 100_000):
-        hi = min(lo + 100_000, len(clu))
-        key = (torch.as_tensor(clu[lo:hi])[:, None] * n_chan
-               + channels[lo:hi]).reshape(-1)
-        value = features[lo:hi].reshape(-1, n_pcs)
-        flat_sum.index_add_(0, key, value)
-        flat_sq.index_add_(0, key, value * value)
-        flat_count.index_add_(0, key, torch.ones_like(key, dtype=torch.float32))
-
-    count = flat_count.clamp_min(1).unsqueeze(1)
-    mean = flat_sum / count
-    variance = (flat_sq / count - mean * mean).clamp_min(0)
-    mean_norm = mean.reshape(n_clusters, n_chan, n_pcs).norm(dim=(1, 2))
-    std_norm = variance.sqrt().reshape(n_clusters, n_chan, n_pcs).norm(dim=(1, 2))
-    return torch.where(std_norm > 0, mean_norm / std_norm,
-                       torch.full_like(mean_norm, float('inf'))).numpy()
-
-
-def _nearest_one_to_one_overlap_votes(query_samples, main_samples,
-                                      main_clusters, window=5):
-    """Vote query events against distinct nearest main events.
-
-    This is an artifact-screening helper, not a cell-identity matcher.  A
-    main event can be used at most once; choosing the first event in a search
-    window allowed dense trains to manufacture a large overlap vote.
-    """
-    query = np.sort(np.asarray(query_samples, dtype=np.int64))
-    main = np.asarray(main_samples, dtype=np.int64)
-    clusters = np.asarray(main_clusters, dtype=np.int64)
-    if len(main) != len(clusters):
-        raise ValueError('main samples and clusters have different lengths')
-    used = np.zeros(len(main), dtype=bool)
-    votes = {}
-    for sample in query:
-        lo = int(np.searchsorted(main, sample - window, side='left'))
-        hi = int(np.searchsorted(main, sample + window, side='right'))
-        if hi <= lo:
-            continue
-        candidates = np.arange(lo, hi, dtype=np.int64)
-        candidates = candidates[~used[candidates]]
-        if len(candidates) == 0:
-            continue
-        best = int(candidates[np.argmin(np.abs(main[candidates] - sample))])
-        used[best] = True
-        label = int(clusters[best])
-        votes[label] = votes.get(label, 0) + 1
-    return votes
-
-
-def _register_residual_detection_templates(ops):
-    """Add universal detection channel maps to the learned export namespace."""
-    if '_residual_template_offset' in ops:
-        return int(ops['_residual_template_offset'])
-    iC = torch.as_tensor(ops['iC'], dtype=torch.long)
-    iCC = torch.as_tensor(ops['iCC'], dtype=torch.long)
-    iCC_mask = torch.as_tensor(ops['iCC_mask'], dtype=torch.bool)
-    iU = torch.as_tensor(ops['iU'], dtype=torch.long)
-    if iC.shape[0] != iCC.shape[0]:
-        raise ValueError('residual and learned channel maps have different widths')
-    device = iCC.device
-    iC = iC.to(device)
-    iU = iU.to(device)
-    xc = torch.as_tensor(ops['xc'], dtype=torch.float64, device=device)
-    yc = torch.as_tensor(ops['yc'], dtype=torch.float64, device=device)
-    if iU.numel() and int(iU.max()) >= len(xc):
-        raise ValueError('learned template center index exceeds probe coordinates')
-    n_old_columns = iCC.shape[1]
-    n_universal = iC.shape[1]
-    old_xy = torch.stack((xc[iU], yc[iU]), dim=0)
-    residual_xy = torch.stack((xc[:n_universal], yc[:n_universal]), dim=0)
-    ops['iCC'] = torch.cat((iCC, iC), dim=1)
-    ops['iCC_mask'] = torch.cat(
-        (iCC_mask, torch.ones((iC.shape[0], n_universal),
-                              dtype=torch.bool, device=device)), dim=1)
-    ops['iU'] = torch.cat(
-        (iU, torch.arange(n_old_columns, n_old_columns + n_universal,
-                          dtype=torch.long, device=device)))
-    # iU indexes columns in iCC after registration, whereas xc/yc index
-    # physical channels.  Keep virtual-template coordinates separately so
-    # PC-feature code cannot index xc/yc with virtual column numbers.
-    ops['_template_xy'] = torch.cat((old_xy, residual_xy), dim=1)
-    ops['_residual_template_offset'] = int(iU.shape[0])
-    return int(iU.shape[0])
-
-
-def _trace(name, **arrays):
-    """Save one sorter stage's spike table when KILOSORT_TRACE_DIR is set.
-
-    Diagnostic only: it writes files and changes nothing in the sort, so the
-    default output (variable unset) is byte-identical. Used to follow each
-    ground-truth spike through detection, extraction, clustering and merges.
-    """
-    out = os.environ.get('KILOSORT_TRACE_DIR')
-    if not out:
-        return
-    os.makedirs(out, exist_ok=True)
-    conv = {}
-    for k, v in arrays.items():
-        if torch.is_tensor(v):
-            v = v.detach().cpu().numpy()
-        conv[k] = np.asarray(v)
-    np.savez(os.path.join(out, f'{name}.npz'), **conv)
-
-
 def detect_spikes(ops, device, bfile, tic0=np.nan, progress_bar=None,
                   clear_cache=False, verbose=False):
-    """Detect spikes via template deconvolution.
-    
-    Parameters
-    ----------
-    ops : dict
-        Dictionary storing settings and results for all algorithmic steps.
-    device : torch.device
-        Indicates whether `pytorch` operations should be run on cpu or gpu.
-    bfile : kilosort.io.BinaryFiltered
-        Wrapped file object for handling data.
-    tic0 : float; default=np.nan.
-        Start time of `run_kilosort`.
-    progress_bar : TODO; optional.
-        Informs `tqdm` package how to report progress, type unclear.
-    clear_cache : bool; False.
-        If True, force pytorch to clear cached cuda memory after some
-        memory-intensive steps in the pipeline.
-    verbose : bool; False.
-        If true, include additional debug-level logging statements.
-
-    Returns
-    -------
-    st : np.ndarray
-        3-column array of peak time (in samples), template, and thresold
-        amplitude for each spike.
-    clu : np.ndarray
-        1D vector of cluster ids indicating which spike came from which cluster,
-        same shape as `st`.
-    tF : torch.Tensor
-        PC features for each spike, with shape
-        (n_spikes, nearest_chans, n_pcs)
-    Wall : torch.Tensor
-        PC feature representation of spike waveforms for each cluster, with shape
-        (n_clusters, n_channels, n_pcs).
-
-    """
-
+    """Detect spikes via universal templates followed by learned-template peeling."""
     tic = time.time()
     logger.info(' ')
-    logger.info(f'Extracting spikes using templates')
-    logger.info('-'*40)
+    logger.info('Extracting spikes using templates')
+    logger.info('-' * 40)
     st0, tF, ops = spikedetect.run(
         ops, bfile, device=device, progress_bar=progress_bar,
         clear_cache=clear_cache, verbose=verbose
-        )
+    )
     tF = torch.from_numpy(tF)
-    _trace('stage1_universal', st=st0, imin=getattr(bfile, 'imin', 0),
-           iC=ops.get('iC', np.zeros(0)), fs=ops['fs'],
-           xcup=ops.get('xcup', np.zeros(0)), ycup=ops.get('ycup', np.zeros(0)))
 
     elapsed = time.time() - tic
     total = time.time() - tic0
@@ -1129,44 +839,25 @@ def detect_spikes(ops, device, bfile, tic0=np.nan, progress_bar=None,
     stats = cuda_memory_stats(device)
     if stats is not None:
         ops['cuda_st0'] = stats
-    logger.info(f'{len(st0)} universal detections extracted in {elapsed:.2f}s; ' +
-                f'total {total:.2f}s')
+    logger.info(f'{len(st0)} universal detections extracted in {elapsed:.2f}s; total {total:.2f}s')
     logger.debug(f'st0 shape: {st0.shape}')
     logger.debug(f'tF shape: {tF.shape}')
     if len(st0) == 0:
         raise ValueError('No spikes detected, cannot continue sorting.')
-    log_performance(logger, 'info', 'Resource usage after spike detect (univ)',
-                    reset=True)
+    log_performance(logger, 'info', 'Resource usage after spike detect (univ)', reset=True)
     log_thread_count(logger)
 
     tic = time.time()
     logger.info(' ')
     logger.info('First clustering')
-    logger.info('-'*40)
+    logger.info('-' * 40)
     clu, Wall = clustering_qr.run(
         ops, st0, tF, mode='spikes', device=device, progress_bar=progress_bar,
         clear_cache=clear_cache, verbose=verbose
-        )
-    use_ei = bool(ops['settings'].get('ei_peel', False))
-    E = None
-    if use_ei:
-        # ei_peel: the peel scores and subtracts each unit's EI (full time resolution, all channels), which holds
-        # the axon at its own delay; the PC template cannot (see kilosort/ei_peel.py).
-        from kilosort import ei_peel
-        E, cnt = ei_peel.unit_eis(ops, bfile, st0, clu, int(clu.max()) + 1, 'detect', device=device)
-        ntot0 = np.bincount(np.asarray(clu).astype(np.int64), minlength=E.shape[0])
-        keep, _ = ei_peel.merge_eis(E, torch.as_tensor(ntot0, device=E.device, dtype=torch.float32))
-        E = E[torch.as_tensor(keep, device=E.device)].contiguous()
-        Wall3 = ei_peel.ei_pcs(ops, E)
-        if ops['settings'].get('discover_templates', False):
-            logger.warning('ei_peel: discover_templates is ignored (the peel uses the EIs only)')
-    else:
-        Wall3 = template_matching.postprocess_templates(
-            Wall, ops, clu, st0, tF, device=device
-            )
-    # First-pass spike table is only needed for clustering / template postproc.
-    # Free it before learned extract allocates another (n_spikes × nC × nPC)
-    # buffer — important on 15 GB hosts with dense MEA.
+    )
+    Wall3 = template_matching.postprocess_templates(
+        Wall, ops, clu, st0, tF, device=device
+    )
     n_univ_spikes = int(len(st0))
     del st0, tF
     if clear_cache:
@@ -1181,62 +872,29 @@ def detect_spikes(ops, device, bfile, tic0=np.nan, progress_bar=None,
     stats = cuda_memory_stats(device)
     if stats is not None:
         ops['cuda_clu0'] = stats
-    logger.info(f'{clu.max()+1} clusters found, in {elapsed:.2f}s; ' +
-                f'total {total:.2f}s')
+    logger.info(f'{clu.max()+1} clusters found, in {elapsed:.2f}s; total {total:.2f}s')
     logger.debug(f'clu shape: {clu.shape}')
     logger.debug(f'Wall shape: {Wall.shape}')
-    log_performance(logger, 'info', 'Resource usage after first clustering',
-                    reset=True)
-   
+    log_performance(logger, 'info', 'Resource usage after first clustering', reset=True)
     log_thread_count(logger)
 
-    # Template discovery: detect spikes in the residual and add new templates
     tic = time.time()
-    if ops['settings'].get('discover_templates', False):
-        Wall3 = discover_templates(
-            ops, bfile, Wall3, device=device,
-            progress_bar=progress_bar, clear_cache=clear_cache,
-            verbose=verbose, tic0=tic0,
-        )
-
-    if not use_ei:
-        from kilosort import collision_templates
-        Wall3 = collision_templates.drop_collision_templates(ops, Wall3)
+    from kilosort import collision_templates
+    Wall3 = collision_templates.drop_collision_templates(ops, Wall3)
     ops['runtime_tprep'] = time.time() - tic
 
     tic = time.time()
     logger.info(' ')
     logger.info('Extracting spikes using cluster waveforms')
-    logger.info('-'*40)
+    logger.info('-' * 40)
     st, tF, ops = template_matching.extract(
         ops, bfile, Wall3, device=device, progress_bar=progress_bar,
-        spike_capacity_hint=int(n_univ_spikes * 1.5) + 10_000, ei=E,
-        )
-    if use_ei:
-        # update: EIs from the peel's own spikes (each unit's spikes now include the events its old EI won), merge
-        # again, and peel the recording again with them.
-        lab = st[:, 1].astype(np.int64)
-        ntot = np.bincount(lab, minlength=E.shape[0])
-        E2, cnt2 = ei_peel.unit_eis(ops, bfile, st, lab, E.shape[0], 'peel', device=device)
-        few = torch.as_tensor((cnt2 < ei_peel.MIN_SPIKES).cpu().numpy() & (ntot >= ei_peel.MIN_SPIKES), device=E.device)
-        E2[few] = E[few]
-        keep, _ = ei_peel.merge_eis(E2, torch.as_tensor(ntot, device=E.device, dtype=torch.float32))
-        logger.info(f'ei_peel pass 2: {int((ntot == 0).sum())} units won no spike in pass 1; '
-                    f'{int(keep.sum())} of {E.shape[0]} EIs kept')
-        E = E2[torch.as_tensor(keep, device=E.device)].contiguous()
-        del st, tF
-        st, tF, ops = template_matching.extract(
-            ops, bfile, None, device=device, progress_bar=progress_bar,
-            spike_capacity_hint=int(n_univ_spikes * 1.5) + 10_000, ei=E,
-            )
-        Wall3 = ei_peel.ei_pcs(ops, E)
-    logger.info(f"peel: {ops.get('n_batches_max_peels', 0)} of {bfile.n_batches} batches "
-                f"reached max_peels ({ops['max_peels']})")
-    if os.environ.get('KILOSORT_TRACE_DIR'):
-        _trace('stage2_learned', st=st,
-               tmain=Wall3.detach().float().norm(dim=1).argmax(dim=1),
-               Wall=Wall3, wPCA=ops['wPCA'], xc=ops['xc'], yc=ops['yc'])
-   
+        spike_capacity_hint=int(n_univ_spikes * 1.5) + 10_000,
+    )
+    logger.info(
+        f"peel: {ops.get('n_batches_max_peels', 0)} of {bfile.n_batches} batches "
+        f"reached max_peels ({ops['max_peels']})"
+    )
     log_thread_count(logger)
 
     elapsed = time.time() - tic
@@ -1246,68 +904,29 @@ def detect_spikes(ops, device, bfile, tic0=np.nan, progress_bar=None,
     stats = cuda_memory_stats(device)
     if stats is not None:
         ops['cuda_st'] = stats
-    logger.info(f'{len(st)} learned-template spikes extracted in {elapsed:.2f}s; ' +
-                f'total {total:.2f}s')
+    logger.info(f'{len(st)} learned-template spikes extracted in {elapsed:.2f}s; total {total:.2f}s')
     logger.debug(f'st shape: {st.shape}')
     logger.debug(f'tF shape: {tF.shape}')
     logger.debug(f'iCC shape: {ops["iCC"].shape}')
     logger.debug(f'iU shape: {ops["iU"].shape}')
 
     log_cuda_details(logger)
-    log_performance(logger, 'info', 'Resource usage after spike detect (learned)',
-                    reset=True)
-
+    log_performance(logger, 'info', 'Resource usage after spike detect (learned)', reset=True)
     return st, tF, Wall, clu
 
 
 def cluster_spikes(st, tF, ops, device, bfile, tic0=np.nan, progress_bar=None,
                    clear_cache=False, verbose=False):
-    """Cluster spikes using graph-based methods.
-    
-    Parameters
-    ----------
-    st : np.ndarray
-        3-column array of peak time (in samples), template, and thresold
-        amplitude for each spike.
-    tF : torch.Tensor
-        PC features for each spike, with shape
-        (n_spikes, nearest_chans, n_pcs)
-    ops : dict
-        Dictionary storing settings and results for all algorithmic steps.
-    device : torch.device
-        Indicates whether `pytorch` operations should be run on cpu or gpu.
-    bfile : kilosort.io.BinaryFiltered
-        Wrapped file object for handling data.
-    tic0 : float; default=np.nan.
-        Start time of `run_kilosort`.
-    progress_bar : TODO; optional.
-        Informs `tqdm` package how to report progress, type unclear.
-    clear_cache : bool; False.
-        If True, force pytorch to clear cached cuda memory after some
-        memory-intensive steps in the pipeline.
-    verbose : bool; False.
-        If True, include additional debug-level logging statements.
-
-    Returns
-    -------
-    clu : np.ndarray
-        1D vector of cluster ids indicating which spike came from which cluster,
-        same shape as `st`.
-    Wall : torch.Tensor
-        PC feature representation of spike waveforms for each cluster, with shape
-        (n_clusters, n_channels, n_pcs).
-    
-    """
+    """Final graph clustering, CCG duplicate merge, and collision resolution."""
     tic = time.time()
     logger.info(' ')
     logger.info('Final clustering')
-    logger.info('-'*40)
+    logger.info('-' * 40)
     clu, Wall = clustering_qr.run(
-        ops, st, tF,  mode = 'template', device=device, progress_bar=progress_bar,
+        ops, st, tF, mode='template', device=device, progress_bar=progress_bar,
         clear_cache=clear_cache, verbose=verbose
-        )
-    _trace('stage3_clustered', st=st, clu=clu)
-    
+    )
+
     elapsed = time.time() - tic
     total = time.time() - tic0
     ops['runtime_clu'] = elapsed
@@ -1315,8 +934,7 @@ def cluster_spikes(st, tF, ops, device, bfile, tic0=np.nan, progress_bar=None,
     stats = cuda_memory_stats(device)
     if stats is not None:
         ops['cuda_clu'] = stats
-    logger.info(f'{clu.max()+1} clusters found, in {elapsed:.2f}s; ' + 
-                f'total {total:.2f}s')
+    logger.info(f'{clu.max()+1} clusters found, in {elapsed:.2f}s; total {total:.2f}s')
     logger.debug(f'clu shape: {clu.shape}')
     logger.debug(f'Wall shape: {Wall.shape}')
     log_thread_count(logger)
@@ -1324,21 +942,14 @@ def cluster_spikes(st, tF, ops, device, bfile, tic0=np.nan, progress_bar=None,
     tic = time.time()
     logger.info(' ')
     logger.info('Merging clusters')
-    logger.info('-'*40)
-    E_fin = None
-    if ops['settings'].get('ei_peel', False):
-        # final merge by EI identity (same neuron = same EI shape and size), not by PC-template similarity
-        from kilosort import ei_peel
-        E_fin, _ = ei_peel.unit_eis(ops, bfile, st, clu, Wall.shape[0], 'peel', device=device)
+    logger.info('-' * 40)
     Wall, clu, is_ref, st, tF = template_matching.merging_function(
-        ops, Wall, clu, st, tF, device=device, check_dt=True, ei=E_fin
-        )
-    # The merge moved each absorbed unit's spikes by the template lag; a spike
-    # in the first or last few samples can now be outside the recording.
+        ops, Wall, clu, st, tF, device=device, check_dt=True
+    )
     st, clu, tF = template_matching.drop_spikes_outside_recording(
-        st, clu, tF, bfile.n_samples, 'merge')
+        st, clu, tF, bfile.n_samples, 'merge'
+    )
     clu = clu.astype('int32')
-    _trace('stage4_merged', st=st, clu=clu)
 
     elapsed = time.time() - tic
     total = time.time() - tic0
@@ -1347,256 +958,23 @@ def cluster_spikes(st, tF, ops, device, bfile, tic0=np.nan, progress_bar=None,
     stats = cuda_memory_stats(device)
     if stats is not None:
         ops['cuda_merge'] = stats
-    logger.info(f'{clu.max()+1} units found, in {elapsed:.2f}s; ' +
-                f'total {total:.2f}s')
+    logger.info(f'{clu.max()+1} units found, in {elapsed:.2f}s; total {total:.2f}s')
     logger.debug(f'clu shape: {clu.shape}')
     logger.debug(f'Wall shape: {Wall.shape}')
 
-    # Coincidence merge: catch splits the template merge misses
-    # Spike-time coincidence alone is not an identity proof. Keep this
-    # experimental merge disabled unless the caller explicitly opts in.
-    frac_thresh = ops['settings'].get('coincidence_frac_thresh', 0.0)
-    if frac_thresh > 0:
-        tic2 = time.time()
-        logger.info(' ')
-        logger.info('Coincidence merge (spike-time overlap)')
-        logger.info('-'*40)
-        isi_threshold = ops['settings'].get('isi_threshold', 0.0)
-        isi_min_spikes = ops['settings'].get('isi_min_spikes', 500)
-        acg_threshold = ops['settings']['acg_threshold']
-        ccg_threshold = ops['settings']['ccg_threshold']
-        Wall, clu, _, st, tF = template_matching.coincidence_merge(
-            ops, Wall, clu, st, tF, frac_thresh=frac_thresh,
-            acg_threshold=acg_threshold, ccg_threshold=ccg_threshold,
-            isi_threshold=isi_threshold, isi_min_spikes=isi_min_spikes,
-            import_unmatched=ops['settings'].get(
-                'coincidence_import_unmatched', True),
-            keep_cleaner=ops['settings'].get(
-                'coincidence_keep_cleaner', False))
-        st, clu, tF = template_matching.drop_spikes_outside_recording(
-            st, clu, tF, bfile.n_samples, 'coincidence merge')
-        clu = clu.astype('int32')
-        _trace('stage5_coincidence', st=st, clu=clu)
-        elapsed2 = time.time() - tic2
-        ops['runtime_coincidence_merge'] = elapsed2
-        logger.info(f'{clu.max()+1} units after coincidence merge, '
-                    f'in {elapsed2:.2f}s')
-
-    # A unit that is the sum of two neighbouring units is their collisions,
-    # recorded as one spike each. Give those spikes back to the pair.
     tic = time.time()
     from kilosort import collision_templates
     Wall, clu, st, tF = collision_templates.resolve_collision_units(
-        ops, Wall, clu, st, tF)
+        ops, Wall, clu, st, tF
+    )
     st, clu, tF = template_matching.drop_spikes_outside_recording(
-        st, clu, tF, bfile.n_samples, 'collision units')
-    _trace('stage6_collision_units', st=st, clu=clu)
+        st, clu, tF, bfile.n_samples, 'collision units'
+    )
     ops['runtime_collision'] = time.time() - tic
 
     log_cuda_details(logger)
-    log_performance(logger, 'info', 'Resource usage after clustering',
-                    reset=True)
-
+    log_performance(logger, 'info', 'Resource usage after clustering', reset=True)
     return clu, Wall, st, tF
-
-
-def residual_recluster(ops, bfile, Wall, clu, st, tF, device=torch.device('cuda'),
-                       residual_Th=4, tic0=np.nan, progress_bar=None,
-                       clear_cache=False, verbose=False):
-    """Detect and cluster spikes in the residual after the main sort.
-
-    Peels the main sort's templates from the raw data, then runs universal
-    detection at a lower threshold on the residual. New clusters are appended
-    to the main sort's output after quality checks.
-    """
-    tic = time.time()
-    logger.info(' ')
-    logger.info(f'Residual re-clustering (Th={residual_Th})')
-    logger.info('-' * 40)
-
-    n_main = int(clu.max()) + 1
-
-    # Step 1: detect spikes in the residual
-    # Wall from cluster_spikes has shape [n_clusters, n_channels, n_pcs].
-    # prepare_matching expects [n_units, n_pcs, n_channels].
-    Wall_peel = Wall.to(device).transpose(1, 2).contiguous()
-    st_res, tF_res = template_matching.extract_residual_spikes(
-        ops, bfile, Wall_peel, device=device, progress_bar=progress_bar,
-        residual_Th=residual_Th)
-
-    if len(st_res) == 0:
-        logger.info('No residual spikes found.')
-        return clu, Wall, st, tF
-
-    tF_res = torch.from_numpy(tF_res)
-    logger.info(f'{len(st_res)} residual spikes detected')
-
-    # Step 2: cluster the residual spikes
-    clu_res, Wall_res = clustering_qr.run(
-        ops, st_res, tF_res, mode='spikes', device=device,
-        progress_bar=progress_bar, clear_cache=clear_cache, verbose=verbose)
-
-    n_res_clusters = int(clu_res.max()) + 1
-    logger.info(f'{n_res_clusters} residual clusters found')
-
-    if n_res_clusters == 0:
-        return clu, Wall, st, tF
-
-    # Step 3: reject peel artifacts and tiny clusters
-    # A peel artifact has most of its spikes time-locked to ONE main cluster.
-    # Check per-cluster overlap: for each residual cluster, find the main
-    # cluster that shares the most spikes (within ±5 samples). If that best
-    # match captures >30% of the residual cluster, it is a peel artifact.
-    fs = ops['fs']
-    acg_threshold = ops['settings']['acg_threshold']
-    ccg_threshold = ops['settings']['ccg_threshold']
-    isi_threshold = ops['settings'].get('isi_threshold', 0.0)
-    isi_min_spikes = ops['settings'].get('isi_min_spikes', 500)
-
-    st_res_samples = (st_res[:, 0] * fs).astype(np.int64)
-    st_main_samples = st[:, 0].astype(np.int64)
-    main_order = np.argsort(st_main_samples)
-    st_main_s = st_main_samples[main_order]
-    clu_main_s = clu[main_order]
-
-    keep_cluster = np.ones(n_res_clusters, dtype=bool)
-    OVERLAP_WINDOW = 5
-
-    for kid in range(n_res_clusters):
-        mask_k = clu_res == kid
-        spikes_k = st_res_samples[mask_k]
-        n_k = len(spikes_k)
-        if n_k < 100:
-            keep_cluster[kid] = False
-            continue
-
-        lo = np.searchsorted(st_main_s, spikes_k - OVERLAP_WINDOW, side='left')
-        hi = np.searchsorted(st_main_s, spikes_k + OVERLAP_WINDOW, side='right')
-        has_match = hi > lo
-        if not has_match.any():
-            continue
-        votes = _nearest_one_to_one_overlap_votes(
-            spikes_k, st_main_s, clu_main_s, window=OVERLAP_WINDOW)
-        if not votes:
-            continue
-        best_clu, best_votes = max(votes.items(), key=lambda item: item[1])
-        best_frac = best_votes / n_k
-
-        # The narrow vote is only a cheap candidate filter.  The actual
-        # duplicate test searches the same +/-2 ms CCG peak-lag window used
-        # by coincidence_merge, so propagation delays are not missed.
-        candidate_clusters = [label for label, count in votes.items()
-                              if count / n_k >= 0.01]
-        peak_frac = 0.0
-        peak_clu = best_clu
-        for main_clu in candidate_clusters:
-            main_train = st_main_s[clu_main_s == main_clu]
-            frac, _ = template_matching._peak_shared_fraction(
-                np.sort(spikes_k), main_train, fs)
-            if frac > peak_frac:
-                peak_frac = frac
-                peak_clu = main_clu
-        if best_frac > 0.30 or peak_frac >= 0.20:
-            keep_cluster[kid] = False
-            ops['residual_clusters_rejected_overlap'] = (
-                int(ops.get('residual_clusters_rejected_overlap', 0)) + 1)
-            logger.debug(
-                f'residual cluster {kid}: rejected '
-                f'(window={best_frac:.2f}, peak={peak_frac:.2f} '
-                f'with main {peak_clu})')
-
-    # Step 4: quality check — ACG / ISI
-    is_ref_res, _ = CCG.refract(
-        clu_res, st_res[:, 0], acg_threshold=acg_threshold,
-        ccg_threshold=ccg_threshold, isi_threshold=isi_threshold,
-        isi_min_spikes=isi_min_spikes)
-    for kid in range(n_res_clusters):
-        if kid < len(is_ref_res) and not is_ref_res[kid]:
-            keep_cluster[kid] = False
-
-    # Step 4b: waveform-SNR gate, with local features aligned to physical
-    # channels before the cluster mean and variance are computed.
-    SNR_RATIO_MIN = 1.5
-    snr = _aligned_cluster_feature_snr(ops, st_res, tF_res, clu_res)
-    keep_cluster &= snr >= SNR_RATIO_MIN
-
-    n_kept = int(keep_cluster.sum())
-    n_rejected = n_res_clusters - n_kept
-    logger.info(f'{n_kept} residual clusters kept, {n_rejected} rejected '
-                f'(overlap/quality/SNR)')
-
-    if n_kept == 0:
-        return clu, Wall, st, tF
-
-    # Step 5: append kept clusters to the main sort
-    # Renumber kept residual clusters starting from n_main
-    remap = np.full(n_res_clusters, -1, dtype=np.int32)
-    new_id = n_main
-    for kid in range(n_res_clusters):
-        if keep_cluster[kid]:
-            remap[kid] = new_id
-            new_id += 1
-
-    # Filter to kept spikes and remap cluster IDs
-    kept_mask = keep_cluster[clu_res]
-    clu_res_kept = remap[clu_res[kept_mask]].astype(np.int32)
-    st_res_kept = st_res[kept_mask]
-    tF_res_kept = tF_res[kept_mask]
-
-    # Convert residual st from (time_sec, ...) format to match main st format
-    # Main st has columns: (time_samples, template_id, threshold_amp)
-    # Residual st from spikedetect has 6 columns: (time_sec, y, amp, imax, batch, template)
-    # We need to convert to the 3-column format used by cluster_spikes output
-    residual_template_offset = _register_residual_detection_templates(ops)
-    st_res_3col = np.zeros((len(st_res_kept), st.shape[1]), dtype=st.dtype)
-    st_res_3col[:, 0] = np.round(st_res_kept[:, 0] * fs)  # integer samples
-    if st.shape[1] > 1:
-        # Residual template IDs are in the appended virtual-template namespace
-        # registered above. Their iCC columns are exactly the universal iC
-        # channel maps used to compute tF_res, so exported positions remain
-        # tied to the actual detection channels.
-        st_res_3col[:, 1] = (
-            residual_template_offset + st_res_kept[:, 5].astype(np.int64))
-    if st.shape[1] > 2:
-        st_res_3col[:, 2] = st_res_kept[:, 2] if st_res_kept.shape[1] > 2 else 0
-
-    # Residual clustering must use the same feature contract as the learned
-    # path. Silent truncation/padding changes the waveform representation and
-    # can make an invalid residual unit look valid.
-    if tF_res_kept.shape[1:] != tF.shape[1:]:
-        raise ValueError(
-            'residual and learned features have incompatible shapes: '
-            f'{tuple(tF_res_kept.shape[1:])} vs {tuple(tF.shape[1:])}')
-
-    # Concatenate
-    clu_out = np.concatenate([clu, clu_res_kept])
-    st_out = np.concatenate([st, st_res_3col])
-    tF_out = torch.cat([tF, tF_res_kept], dim=0)
-
-    # Cluster templates must have the same channel/PC contract too.
-    Wall_res_kept = Wall_res[keep_cluster]
-    if Wall_res_kept.shape[1:] != Wall.shape[1:]:
-        raise ValueError(
-            'residual and learned templates have incompatible shapes: '
-            f'{tuple(Wall_res_kept.shape[1:])} vs {tuple(Wall.shape[1:])}')
-    Wall_out = torch.cat([Wall, Wall_res_kept], dim=0)
-
-    # Re-sort by time
-    order = np.argsort(st_out[:, 0])
-    st_out = st_out[order]
-    clu_out = clu_out[order]
-    tF_out = tF_out[order]
-
-    elapsed = time.time() - tic
-    total = time.time() - tic0
-    ops['runtime_residual'] = elapsed
-    ops['residual_clusters_found'] = n_res_clusters
-    ops['residual_clusters_kept'] = n_kept
-    logger.info(f'Residual re-clustering: {n_kept} new clusters in {elapsed:.2f}s; '
-                f'total {total:.2f}s')
-    logger.info(f'{int(clu_out.max()) + 1} total clusters')
-
-    return clu_out, Wall_out, st_out, tF_out
 
 
 def save_sorting(ops, results_dir, st, clu, tF, Wall, imin, tic0=np.nan,
@@ -1791,13 +1169,9 @@ def load_sorting(results_dir, device=None, load_extra_vars=False):
     kept_spikes = np.load(results_dir / 'kept_spikes.npy')
     acg_threshold = ops['settings']['acg_threshold']
     ccg_threshold = ops['settings']['ccg_threshold']
-    isi_threshold = ops['settings'].get('isi_threshold', 0.0)
-    isi_min_spikes = ops['settings'].get('isi_min_spikes', 500)
     is_ref, est_contam_rate = CCG.refract(clu, st / ops['fs'],
                                           acg_threshold=acg_threshold,
-                                          ccg_threshold=ccg_threshold,
-                                          isi_threshold=isi_threshold,
-                                          isi_min_spikes=isi_min_spikes)
+                                          ccg_threshold=ccg_threshold)
 
     results = [ops, st, clu, similar_templates, is_ref,
                est_contam_rate, kept_spikes]

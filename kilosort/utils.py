@@ -269,7 +269,10 @@ def get_performance():
     # GPU stats
     if torch.cuda.is_available():
         if _NVML_EXISTS:
-            gpu = torch.cuda.utilization()
+            try:
+                gpu = torch.cuda.utilization()
+            except Exception:
+                gpu = None
         else:
             gpu = None
         gpu_avail, gpu_total = torch.cuda.mem_get_info()
@@ -470,9 +473,7 @@ def _runtime_rows(ops):
         ('spike det. (learn)', ops['runtime_st']),
         ('cluster (final)', ops['runtime_clu']),
         ('cluster merge', ops['runtime_merge']),
-        ('coincidence merge', ops.get('runtime_coincidence_merge')),
         ('collision units', ops.get('runtime_collision')),
-        ('residual recluster', ops.get('runtime_residual')),
         ('same-neuron merge', ops.get('runtime_same_neuron')),
         ('axonal labels', axonal),
         ('postprocessing', ops['runtime_postproc'] - (axonal or 0)),

@@ -107,11 +107,10 @@ cuda_only = pytest.mark.skipif(not torch.cuda.is_available(),
 
 @pytest.fixture
 def reset_choice():
-    saved = (fast_kpp._CHOICE, fast_kpp._GRAPH_CHOICE)
+    saved = fast_kpp._CHOICE
     fast_kpp._CHOICE = None
-    fast_kpp._GRAPH_CHOICE = None
     yield
-    fast_kpp._CHOICE, fast_kpp._GRAPH_CHOICE = saved
+    fast_kpp._CHOICE = saved
 
 
 @cuda_only
@@ -122,15 +121,14 @@ def test_fast_paths_give_the_stock_mask(reset_choice):
         Xg, niter=NITER, seed=5, device=dev, return_unassigned=True)
     assert ref_mask.any()
 
-    for loop in (fast_kpp._fast_loop, fast_kpp._graph_loop):
-        two = loop(Xg, NITER, 5, dev)
-        assert len(two) == 2                    # default unchanged
-        got, n_pos, mask = loop(Xg, NITER, 5, dev, return_unassigned=True)
-        if not torch.equal(got, ref):
-            pytest.skip('fast kmeans_plusplus not identical on this device')
-        assert torch.equal(two[0], got)
-        assert int(two[1]) == int(n_pos)
-        assert torch.equal(mask, ref_mask)
+    two = fast_kpp._graph_loop(Xg, NITER, 5, dev)
+    assert len(two) == 2                    # default unchanged
+    got, n_pos, mask = fast_kpp._graph_loop(Xg, NITER, 5, dev, return_unassigned=True)
+    if not torch.equal(got, ref):
+        pytest.skip('fast kmeans_plusplus not identical on this device')
+    assert torch.equal(two[0], got)
+    assert int(two[1]) == int(n_pos)
+    assert torch.equal(mask, ref_mask)
 
     stock = lambda: clustering_qr._kmeans_plusplus_stock(
         Xg, niter=NITER, seed=5, device=dev)

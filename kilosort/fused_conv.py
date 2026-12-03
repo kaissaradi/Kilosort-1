@@ -1,27 +1,4 @@
-"""conv1d(X.unsqueeze(1), W.unsqueeze(1), padding=W.shape[1] // 2) as one Triton kernel.
-
-Both detection stages start each batch with this convolution: X (n_chan, NT)
-against a small filter bank W (n_filters, nt) -- the universal templates
-(10 x 61) in spikedetect.template_match and the PCs (6 x 61) in
-template_matching.matching_projection. cuDNN runs it as implicit_convolve_sgemm
-at 8.0-9.0 ms per batch at 519 x 10122 (RTX A2000); it is ~3.2 GFLOP.
-
-BIT-IDENTITY. Each output is sum_k W[o, k] * X[c, t + k - nt//2] with zero
-padding outside [0, NT). Modelled against cuDNN on real batches of
-20260505A/data019: one FMA chain over the taps in ascending k, starting from
-zero, reproduces every output bit for bit (8 batches, both filter banks, all
-block sizes tried); reversed order or any split of the taps into partial sums
-matches only 17-24% of outputs. The kernel emits that chain.
-
-Not trusted: which algorithm cuDNN uses depends on shapes, the cuDNN build and
-the determinism flags. `conv1d_same` compares the kernel with cuDNN bit for bit
-on the first call for each input signature, and uses it for that signature
-only if equal; otherwise it calls cuDNN for the rest of the process.
-KILOSORT_NO_FUSED_CONV=1 (check-only) always calls cuDNN.
-
-Measured (ms per batch, cuDNN -> this kernel): templates 8.5-9.6 -> 2.2-2.7,
-PCs 8.0-9.0 -> 1.5-2.0.
-"""
+"""Bit-identical same-padded 1-D convolution kernel for small filter banks."""
 import logging
 import os
 
@@ -34,11 +11,10 @@ try:
     import triton
     import triton.language as tl
     _HAVE_TRITON = True
-except Exception:  # pragma: no cover - depends on the install
+except Exception:  # pragma: no cover
     _HAVE_TRITON = False
 
 _CONFIGS = ((1024, 8), (512, 4), (256, 4))
-# signature -> config, or False for "use cuDNN"
 _CHOICE = {}
 
 
@@ -48,20 +24,20 @@ if _HAVE_TRITON:
     def _conv_same_kernel(X_ptr, W_ptr, Out_ptr, NT, sX0, sW0, sO0, sO1,
                           NTAP: tl.constexpr, NO: tl.constexpr,
                           NO_P: tl.constexpr, BLOCK: tl.constexpr):
-        c = tl.program_id(0)
+        c = tl.program_id(0).to(tl.int64)
         t = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
         tm = t < NT
         oo = tl.arange(0, NO_P)
         om = oo < NO
         pad = NTAP // 2
-        xrow = X_ptr + c.to(tl.int64) * sX0
+        xrow = X_ptr + c * sX0
         acc = tl.zeros((NO_P, BLOCK), tl.float32)
         for k in tl.static_range(NTAP):
             src = t + (k - pad)
             x = tl.load(xrow + src, mask=tm & (src >= 0) & (src < NT), other=0.0)
             w = tl.load(W_ptr + oo * sW0 + k, mask=om, other=0.0)
             acc = acc + w[:, None] * x[None, :]
-        tl.store(Out_ptr + c.to(tl.int64) * sO0 + oo[:, None] * sO1 + t[None, :],
+        tl.store(Out_ptr + c * sO0 + oo[:, None].to(tl.int64) * sO1 + t[None, :],
                  acc, mask=om[:, None] & tm[None, :])
 
 
@@ -76,8 +52,8 @@ def _run(X, W, cfg):
     out = torch.empty((C, NO, NT), dtype=torch.float32, device=X.device)
     _conv_same_kernel[(C, triton.cdiv(NT, block))](
         X, W, out, NT, X.stride(0), W.stride(0), out.stride(0), out.stride(1),
-        NTAP=NTAP, NO=NO, NO_P=triton.next_power_of_2(NO), BLOCK=block,
-        num_warps=nw)
+        NTAP=NTAP, NO=NO, NO_P=triton.next_power_of_2(NO), BLOCK=block, num_warps=nw
+    )
     return out
 
 
@@ -90,17 +66,11 @@ def _eligible(X, W):
         return False
     if X.dim() != 2 or W.dim() != 2 or X.stride(1) != 1:
         return False
-    if not W.is_contiguous() or W.shape[1] % 2 != 1 or W.shape[0] > 64:
-        return False
-    return True
+    return W.is_contiguous() and W.shape[1] % 2 == 1 and W.shape[0] <= 64
 
 
 def conv1d_same(X, W):
-    """conv1d(X.unsqueeze(1), W.unsqueeze(1), padding=W.shape[1] // 2).
-
-    X: (n_chan, NT) float32, W: (n_filters, nt) float32 with nt odd.
-    Returns (n_chan, n_filters, NT), the same tensor bit for bit.
-    """
+    """Bit-identical Triton equivalent of `conv1d(X.unsqueeze(1), W.unsqueeze(1), padding=nt//2)`."""
     if not _eligible(X, W):
         return _stock(X, W)
     sig = (X.device, tuple(X.shape), tuple(W.shape),
@@ -117,15 +87,11 @@ def conv1d_same(X, W):
         try:
             out = _run(X, W, c)
             ok = torch.equal(out.view(torch.int32), ref.view(torch.int32))
-        except Exception as e:
-            logger.debug(f'fused conv config {c} failed to run: {e}')
+        except Exception:
             continue
         if ok:
             _CHOICE[sig] = c
-            logger.info(f'fused conv enabled for X {tuple(X.shape)}, W '
-                        f'{tuple(W.shape)}: bit-identical to cuDNN, config {c}')
+            logger.info(f'fused conv enabled for X {tuple(X.shape)}, W {tuple(W.shape)}: config {c}')
             return ref
     _CHOICE[sig] = False
-    logger.info(f'fused conv disabled for X {tuple(X.shape)}, W '
-                f'{tuple(W.shape)}: not bit-identical to cuDNN here')
     return ref

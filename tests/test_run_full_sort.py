@@ -17,14 +17,14 @@ def test_override_can_add_a_new_registered_setting_to_old_ops():
     settings = {'fs': 20_000}
 
     overrides = runner.apply_overrides(
-        settings, ['final_merge_borderline_rescue=true'])
+        settings, ['refractory_merge_veto=false'])
 
-    assert overrides == {'final_merge_borderline_rescue': True}
-    assert settings['final_merge_borderline_rescue'] is True
+    assert overrides == {'refractory_merge_veto': False}
+    assert settings['refractory_merge_veto'] is False
 
 
 def test_override_still_rejects_typos():
     runner = _load_runner()
 
     with pytest.raises(ValueError, match='not a registered Kilosort setting'):
-        runner.apply_overrides({}, ['final_merge_borderline_resuce=true'])
+        runner.apply_overrides({}, ['refractory_merge_veot=false'])

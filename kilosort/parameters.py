@@ -419,132 +419,7 @@ EXTRA_PARAMETERS = {
         'description':
             """
             Cross-correlogram threshold used by the swarm splitter to decide that
-            two candidate clusters are one neuron and must not be split. This is
-            separate from `ccg_threshold`, which the splitter never reads: the
-            two call different check_CCG implementations. Raise it to split less.
-            """
-    },
-
-    'isi_threshold': {
-        'gui_name': 'ISI threshold', 'type': float, 'min': 0, 'max': 1.0,
-        'exclude': [], 'default': 0.0, 'step': 'clustering',
-        'description':
-            """
-            ISI-based fallback for the quality classifier, OFF by default (0).
-            When > 0, a cluster that fails the ACG test (R12 >= acg_threshold)
-            is still labeled "good" when fewer than this fraction of its spikes
-            violate the 1.5 ms refractory period and it has at least
-            ``isi_min_spikes`` spikes. A "good" cluster may also anchor a final
-            merge. Caution: a random, non-refractory train at rate r has about
-            r * 1.5 ms of its intervals below 1.5 ms, so 0.01 passes ANY train
-            under ~6.7 Hz. Turning it off (0.01 -> 0) raised precision on two
-            ground truths with recall unchanged (20260514A/data003 best-unit
-            0.8853 -> 0.8947; data000 0.7746 -> 0.7844, 2026-09-22).
-            """
-    },
-
-    'isi_min_spikes': {
-        'gui_name': 'ISI min spikes', 'type': int, 'min': 0, 'max': np.inf,
-        'exclude': [], 'default': 500, 'step': 'clustering',
-        'description':
-            """
-            Minimum spike count required for the ISI fallback. Clusters with
-            fewer spikes cannot use the ISI criterion because the violation rate
-            estimate is too noisy.
-            """
-    },
-
-    'coincidence_frac_thresh': {
-        'gui_name': 'coincidence merge threshold', 'type': float,
-        'min': 0, 'max': 1.0, 'exclude': [], 'default': 0,
-        'step': 'postprocessing',
-        'description':
-            """
-            Minimum shared-spike fraction at the CCG peak lag for the
-            coincidence merge pass. Two clusters whose smaller train shares
-            at least this fraction of spikes with the larger are merged if the
-            union passes the ACG test. Catches splits where the same cell
-            lands on templates at different channels (axonal propagation).
-            Set above 0 only for an explicitly validated duplicate-collapse
-            experiment; the default is 0 because this pass has no EI gate.
-            """
-    },
-
-    'coincidence_import_unmatched': {
-        'gui_name': 'coincidence merge imports unmatched', 'type': bool,
-        'min': None, 'max': None, 'exclude': [], 'default': True,
-        'step': 'postprocessing',
-        'description':
-            """
-            What an accepted coincidence pair does with the smaller unit's
-            spikes that do NOT coincide with the larger unit. True (the
-            original behaviour): they join the larger unit, so a smaller unit
-            that also holds a second neuron contaminates the target. False:
-            only the matched copies are deleted; the unmatched spikes stay as
-            their own unit, so the pass removes duplicates but cannot fuse two
-            neurons. The acceptance gates are the same in both modes.
-            """
-    },
-
-    'coincidence_keep_cleaner': {
-        'gui_name': 'coincidence drop-only keeps cleaner unit', 'type': bool,
-        'min': None, 'max': None, 'exclude': [], 'default': False,
-        'step': 'postprocessing',
-        'description':
-            """
-            Only used when coincidence_import_unmatched is False. If the
-            smaller unit's existing CCG contamination estimate is at least
-            one percentage point lower than the larger unit's, keep the
-            smaller unit intact and delete the matched copies from the larger
-            unit. Otherwise retain the size-directed drop-only behaviour.
-            This is experimental and default-off.
-            """
-    },
-
-    'lam': {
-        'gui_name': 'amplitude prior', 'type': float, 'min': 0, 'max': 100,
-        'exclude': [], 'default': 0, 'step': 'template_matching',
-        'description':
-            """
-            Amplitude regularization strength for the template-matching
-            detection score, ported from Kilosort 2.5. When > 0, the peel
-            loop scores each template with a log-likelihood ratio that
-            combines the raw projection with a Gaussian prior centred on
-            the template's expected amplitude (mu). This boosts detection
-            of spikes whose spatial projection is weak but whose amplitude
-            matches the template. Set to 0 (default) for the stock ks4
-            score (relu(projection)**2). A value of 10 matches the ks2.5
-            default.
-            """
-    },
-
-    'discover_templates': {
-        'gui_name': 'discover templates', 'type': bool,
-        'min': 0, 'max': 1,
-        'exclude': [], 'default': False, 'step': 'template_matching',
-        'description':
-            """
-            After the first clustering, peel the learned templates from the
-            data and run universal detection on the residual to find cells
-            that the initial clustering missed. New templates are added to
-            the template set before the final extraction pass. Inspired by
-            Kilosort 2.5's learnTemplates residual discovery. Default False.
-            """
-    },
-
-    'residual_Th': {
-        'gui_name': 'residual threshold', 'type': float, 'min': 0, 'max': 20,
-        'exclude': [], 'default': 0, 'step': 'postprocessing',
-        'description':
-            """
-            Detection threshold for the residual re-clustering pass. After the
-            main sort, the raw data is re-read and the main templates are peeled
-            off. Universal detection runs on the residual at this threshold to
-            find cells too small for the main pass. New clusters that pass the
-            quality classifier are appended to the output. Set to 0 (default) to
-            disable the residual pass. A value of 7 is recommended; it sits
-            near the noise floor of the summed detection statistic and rejects
-            most subtraction artifacts while retaining real cells.
+            two candidate clusters are one neuron and must not be split.
             """
     },
 
@@ -553,69 +428,8 @@ EXTRA_PARAMETERS = {
         'exclude': [], 'default': 10, 'step': 'postprocessing',
         'description':
             """
-            How many times the duplicate-merge stage may re-sort by the updated
-            spike counts and sweep the cluster list again. The stage stops early
-            when it reaches a unit with zero spikes, which on a stale ordering
-            happens in the MIDDLE of the list and abandons every unit below it
-            unexamined -- one pass on 20260818B made 86 merges and left 130 that
-            its own criteria said to make. Sweeping to a fixpoint fixes that.
-            Set to 1 to reproduce the old single-pass behaviour bug-for-bug;
-            reaching the limit is not an error, it just leaves the remaining
-            merges unmade. 0 is floored to 1 and is therefore the single-pass
-            arm, not a no-merge arm; -1 is the one that actually makes no merges
-            at all, for isolating what this stage contributes.
-            """
-    },
-
-    'final_merge_union_acg_veto': {
-        'gui_name': 'final merge union ACG veto', 'type': bool, 'min': None,
-        'max': None, 'exclude': [], 'default': False, 'step': 'postprocessing',
-        'description':
-            """
-            In the final CCG-mode clustering merge stage, refuse a candidate
-            merge when the prospective union spike train is not refractory.
-            The union is checked after applying the same template-alignment
-            shift that the merge would commit. This is separate from
-            `refractory_merge_veto`, which applies earlier during hierarchical
-            clustering and uses different behavior.
-            """
-    },
-
-    'final_merge_borderline_rescue': {
-        'gui_name': 'final merge borderline rescue', 'type': bool, 'min': None,
-        'max': None, 'exclude': [], 'default': False, 'step': 'postprocessing',
-        'description':
-            """
-            Recover complementary amplitude-state fragments that narrowly miss
-            the ordinary cross-CCG threshold. A rejected pair is rescued only
-            when it passes the relaxed CCG threshold, its prospective union is
-            refractory, and its templates remain strongly correlated after
-            undoing spatial whitening. Off by default while the rule is being
-            validated across preparations.
-            """
-    },
-
-    'final_merge_borderline_ccg_threshold': {
-        'gui_name': 'borderline merge CCG threshold', 'type': float,
-        'min': 0.0, 'max': 1.0, 'exclude': [], 'default': 0.22,
-        'step': 'postprocessing',
-        'description':
-            """
-            Upper R12 limit used only by final_merge_borderline_rescue. It must
-            be greater than ccg_threshold: the rescue revisits pairs that fail
-            at ccg_threshold, so a lower or equal value can never rescue one,
-            and the rescue is then disabled with a warning.
-            """
-    },
-
-    'final_merge_borderline_template_r': {
-        'gui_name': 'borderline physical template correlation', 'type': float,
-        'min': -1.0, 'max': 1.0, 'exclude': [], 'default': 0.8,
-        'step': 'postprocessing',
-        'description':
-            """
-            Minimum best-lag correlation between spatially unwhitened templates
-            for final_merge_borderline_rescue.
+            Maximum sweeps over the cluster list during final CCG duplicate merge
+            (-1 disables merging; 1 reproduces single-pass stock behaviour).
             """
     },
 
@@ -624,13 +438,8 @@ EXTRA_PARAMETERS = {
         'max': 2.0, 'exclude': [], 'default': 0.35, 'step': 'clustering',
         'description':
             """
-            How many sub-refractory ISIs a union may have, as a fraction of the
-            count independent spike trains at the same rates would produce,
-            before refractory_merge_veto refuses the merge. Lower is stricter.
-
-            0.35 is inherited from the GT-free contamination metric this veto is
-            scored on, which makes that headline partly self-referential; the
-            value is worth sweeping on its own rather than assumed.
+            Maximum sub-refractory ISI ratio (relative to Poisson expectation)
+            permitted in a merged cluster before `refractory_merge_veto` splits it.
             """
     },
 
@@ -639,34 +448,8 @@ EXTRA_PARAMETERS = {
         'max': 1.0, 'exclude': [], 'default': 0.01, 'step': 'clustering',
         'description':
             """
-            Significance required before refractory_veto_ratio is acted on: the
-            Poisson survival probability of the observed violation count at the
-            chance rate must fall below this. It is what stops a handful of
-            violations on a small unit from being read as two neurons.
-
-            Ratio without alpha misfires on small units, alpha without ratio
-            misfires on large ones -- the raw violation percentage is diluted by
-            unit size, which is how an earlier ISI test produced five false
-            over-splits. Both conditions are required.
-            """
-    },
-
-    'ei_peel': {
-        'gui_name': 'peel with EIs', 'type': bool,
-        'min': None, 'max': None, 'exclude': [], 'default': False,
-        'step': 'spike detection',
-        'description':
-            """
-            Score and subtract each unit's EI (mean whitened waveform on all
-            channels, full time resolution) in the peel instead of its PC
-            template. The PC template cannot hold a waveform that arrives later
-            on distant channels (an axon), so the peel leaves the axon behind
-            and detects it again as a second unit. EIs merge at lagged cosine
-            >= 0.9, are re-estimated from the first peel's spikes, and the
-            recording is peeled a second time. The final merge then joins two
-            units only if their EIs match in shape (lagged cosine >= 0.9) and
-            size (ratio 0.67-1.5) and their spike trains are cross-refractory.
-            Experimental; off by default (stock behaviour).
+            Poisson upper-tail significance threshold required before
+            `refractory_veto_ratio` vetoes a merge.
             """
     },
 
@@ -675,24 +458,8 @@ EXTRA_PARAMETERS = {
         'max': None, 'exclude': [], 'default': True, 'step': 'clustering',
         'description':
             """
-            Refuse a hierarchical merge whose two halves, combined, could not be
-            one neuron -- more sub-refractory ISIs than chance allows, with the
-            spike count to make that significant.
-
-            The other gates ask whether the two halves belong together (global
-            modularity, a cross-correlogram refractory dip, bimodality of the
-            projection). None of them asks whether the RESULT is a single cell,
-            and 25% of the merges the splitter kept produced a union that was
-            refractorily impossible. Because maketree only agglomerates and the
-            splitter only prunes merges, such a fusion is permanent: no later
-            stage in the sorter can subdivide it.
-
-            The veto only ever turns a keep-merged into a split, so it can add
-            fragments but never fuse anything. Measured on four ground-truth
-            benches at five seeds each: contaminated spike mass down 16% (d007,
-            d005), 20% (d501) and 6% (data002), improving on 10 of 10 seeds,
-            with recall bit-identical on 10 of 12 seed pairs and one seed
-            improved. Set False to reproduce the previous behaviour.
+            Refuse a hierarchical merge whose combined spike train violates the
+            refractory period significantly above the single-neuron rate.
             """
     },
 

@@ -253,73 +253,15 @@ def template_centers(ops):
 
 
 def _template_match_body(Bsl, weigh, iC, iC2_flat, nC2, Nfilt):
-    """One time-chunk of the template_match loop: gather, project, reduce.
-
-    Factored out only so torch.compile can fuse it. The statements are the
-    stock ones in the stock order -- see the notes in template_match for why
-    the max/gather pair must not be rewritten.
-    """
+    """One time-chunk of the template_match loop: gather, project, reduce."""
     A = torch.einsum('ijk, jklm-> iklm', weigh, Bsl[iC])
-    A = A.transpose(1,2)
+    A = A.transpose(1, 2)
     A = A.reshape(-1, Nfilt, Bsl.shape[-1])
     Aa, imax = torch.max(A.abs(), 0)
     sgn = torch.gather(A, 0, imax.unsqueeze(0)).squeeze(0).sign()
-    imax = (1+imax) * sgn
+    imax = (1 + imax) * sgn
     Amax = torch.max(Aa.index_select(0, iC2_flat).view(nC2, Nfilt, -1), 0)[0]
     return Aa, imax, Amax
-
-
-# The loop above is memory-bound, but it moves its intermediates at only
-# ~23 GB/s -- far under this card's peak. That is not a bandwidth limit, it is
-# per-op HBM round-tripping, which Inductor fusion removes: ~1.25x on
-# template_match, bit-identical to eager on an RTX A2000 (verified against the
-# full 10.2 GB benchmark, see HANDOFF.md).
-#
-# Bit-identity is a property of the generated kernels, so it is NOT guaranteed
-# on a different GPU or torch build. Set KILOSORT_NO_COMPILE=1 to force the
-# eager path; validate counts before trusting the compiled path on new hardware.
-_TM_BODY = None
-
-def _template_match_body_dispatch(*args):
-    """Compiled loop body, falling back to eager if Inductor is unusable.
-
-    CPU / no-CUDA fieldlab builds stay on the eager path: torch.compile's
-    Inductor compile cost and lack of win on CPU dominate short MEA runs and
-    can fail hard. Set KILOSORT_FORCE_COMPILE=1 to opt in on CPU; set
-    KILOSORT_NO_COMPILE=1 to force eager on GPU.
-    """
-    global _TM_BODY
-    if _TM_BODY is None:
-        force_compile = os.environ.get('KILOSORT_FORCE_COMPILE')
-        no_compile = os.environ.get('KILOSORT_NO_COMPILE')
-        use_compile = (
-            not no_compile
-            and (force_compile or torch.cuda.is_available())
-        )
-        if not use_compile:
-            _TM_BODY = _template_match_body
-        else:
-            try:
-                # coordinate_descent_tuning tiles these reductions harder. Set
-                # once, here, and NOT per call: wrapping every call in
-                # _icfg.patch() costs more than the tuning wins (40 calls per
-                # batch made the compiled path slower than eager).
-                import torch._inductor.config as _icfg
-                _icfg.coordinate_descent_tuning = True
-                # dynamic=False: the ragged last chunk gets its own graph rather
-                # than forcing a slower dynamic-shape kernel for every chunk.
-                _TM_BODY = torch.compile(_template_match_body, dynamic=False)
-            except Exception as e:
-                logger.info(f'torch.compile unavailable, using eager: {e}')
-                _TM_BODY = _template_match_body
-    try:
-        return _TM_BODY(*args)
-    except Exception as e:
-        if _TM_BODY is _template_match_body:
-            raise
-        logger.warning(f'torch.compile failed, falling back to eager: {e}')
-        _TM_BODY = _template_match_body
-        return _TM_BODY(*args)
 
 
 def template_match(X, ops, iC, iC2, weigh, device=torch.device('cuda'),
@@ -329,34 +271,9 @@ def template_match(X, ops, iC, iC2, weigh, device=torch.device('cuda'),
     nk = ops['settings']['n_templates']
     NT = X.shape[-1]
     Nfilt = iC.shape[1]
-    # Column tiling for the loop below. The stock rule was a flat niter=40,
-    # which is sized for the stock batch_size=60000 (NT~60122 -> ~1500-column
-    # chunks). MEA sorts run batch_size=10000, where 40 iterations means
-    # 254-column chunks: identical work split into 6x more kernel launches,
-    # each too small to fill the GPU.
-    #
-    # Tiling is arithmetically inert. The einsum's only summed index is the
-    # neighbour axis j; time-within-chunk (m) is a pure batch dimension, and
-    # every reduction after the loop (max over templates, max over nC2
-    # neighbours, max_pool1d, threshold) runs on the reassembled full-width
-    # (Nfilt, NT) buffers. So each output column comes out the same no matter
-    # which chunk it landed in -- verified per-element on (xy, imax, amp,
-    # adist) for niter in {40,20,16,13,10,8,6,5,4,3}, and end-to-end on a
-    # 300-batch sort of 20260724A (see KS4_VALIDATION_NOTES.md).
-    #
-    # Measured there (Nfilt=4048, nC=10, nk=10, NT=10122):
-    #   niter 40 -> 212.8 ms/batch (chunk  254, 2832 MiB peak)   stock
-    #   niter 10 -> 196.3 ms/batch (chunk 1013, 4621 MiB peak)   best
-    #   niter  8 -> 298.8 ms/batch (chunk 1266, 6217 MiB peak)   cliff
-    # There is a hard cliff just past ~1024 columns, so target that and no
-    # more. min(40, ...) means this can only ever REDUCE over-tiling on short
-    # batches: any NT >= 40*1024 keeps the stock tiling exactly, so the
-    # default-batch_size path is untouched.
-    TARGET_CHUNK = 1024
-    niter = min(40, max(1, -(-NT // TARGET_CHUNK)))
-    nb = (NT-1)//niter+1
+    niter = min(40, max(1, -(-NT // 1024)))
+    nb = (NT - 1) // niter + 1
 
-    # Cache unsqueezed templates across batches (wTEMP is fixed for the pass).
     if scratch is not None and scratch.get('W') is not None:
         W = scratch['W']
     else:
@@ -364,19 +281,10 @@ def template_match(X, ops, iC, iC2, weigh, device=torch.device('cuda'),
         if scratch is not None:
             scratch['W'] = W
     if ops['wTEMP'].shape[-1] == nt:
-        # Same tensor as the conv1d below, bit for bit (fused_conv.py).
         B = fused_conv.conv1d_same(X, W[:, 0])
     else:
-        B = conv1d(X.unsqueeze(1), W, padding=nt//2)
-    # Reuse (Nfilt, NT) peak buffers across batches when sizes match — saves
-    # ~3×Nfilt×NT alloc on every batch of universal detect (dominant stage).
-    # imaxs is signed template index encoding; int32 covers n_templates and
-    # peak-pool indices on MEA scales and halves the int64 slab (~0.6 GiB at
-    # 2600×60k vs float32 As/Amaxs peers).
-    #
-    # Do NOT zero_() on reuse: the niter loop writes every column of As /
-    # Amaxs / imaxs exactly once (chunks tile [0, NT)). zero_ was pure
-    # bandwidth on the hottest path (~3×Nfilt×NT writes per batch).
+        B = conv1d(X.unsqueeze(1), W, padding=nt // 2)
+
     if (scratch is not None
             and scratch.get('As') is not None
             and scratch['As'].shape == (Nfilt, NT)
@@ -386,86 +294,44 @@ def template_match(X, ops, iC, iC2, weigh, device=torch.device('cuda'),
         Amaxs = scratch['Amaxs']
         imaxs = scratch['imaxs']
     else:
-        As    = torch.empty((Nfilt, NT), device=device)
+        As = torch.empty((Nfilt, NT), device=device)
         Amaxs = torch.empty((Nfilt, NT), device=device)
         imaxs = torch.empty((Nfilt, NT), dtype=torch.int32, device=device)
         if scratch is not None:
             scratch['As'] = As
             scratch['Amaxs'] = Amaxs
             scratch['imaxs'] = imaxs
-    # iC2 is (nC2, Nfilt); flattening it lets the neighbour max below use
-    # index_select, which reaches the same elements on a faster path than
-    # advanced indexing. Not cached: iC2 is contiguous (nearest_chans), so
-    # reshape is a view and costs a few microseconds per batch. (A cache keyed
-    # on `id(iC2)` compared with `is` never hit, and an id can be reused by a
-    # new tensor once the old one is freed.)
+
     iC2_flat = iC2.reshape(-1)
     nC2 = iC2.shape[0]
 
-    # NOTE on the body: do not replace its max/gather pair with a max/min pair.
-    # That rewrite is 1.46x faster on that statement but resolves exact
-    # positive/negative magnitude ties (dense at the zero-padded batch edges)
-    # toward the positive branch, where torch.max resolves toward whichever
-    # index it reaches first. It passed a 12-batch bit-identity self-test and a
-    # 60 s end-to-end run, then changed the full-file result: +567 spikes,
-    # -25 good units, -3.2% clean yield. The gather is bit-identical by
-    # construction: it reads the same one element per output position as the
-    # stock three-way advanced index.
-    #
-    # Storing Aa/imax/Amax from inside the compiled region was tried and is
-    # slower (1.16x vs 1.25x) -- the copy_ into strided views costs more than
-    # the round-trip it saves.
-    def _fill(body):
+    def eager_fill():
         for t in range(niter):
-            lo, hi = nb*t, min(nb*(t+1), NT)
-            Aa, imax, Amax = body(
-                B[:, :, lo:hi], weigh, iC, iC2_flat, nC2, Nfilt)
+            lo, hi = nb * t, min(nb * (t + 1), NT)
+            Aa, imax, Amax = _template_match_body(
+                B[:, :, lo:hi], weigh, iC, iC2_flat, nC2, Nfilt
+            )
             As[:, lo:hi] = Aa
             imaxs[:, lo:hi] = imax.to(torch.int32)
             Amaxs[:, lo:hi] = Amax
 
-    def eager_fill():
-        _fill(_template_match_body)
-
-    def stock_fill():
-        _fill(_template_match_body_dispatch)
-
-    # Fused Triton path: same arithmetic, ~1/130 of the memory traffic, 6.9x
-    # on this loop. It fills the same three buffers in one launch pair and
-    # needs no column tiling at all. try_fill validates it against eager_fill
-    # element-by-element on the first batch of every sort (avoiding a ~30 s
-    # torch.compile warmup that would be discarded once Triton passes) and
-    # returns False for the rest of the run if it does not match exactly -- see
-    # fused_detect.py for why that check is not optional.
-    #
-    # Amaxs (the neighbour max) is skipped on the fused path once the
-    # neighbour-last peak selection below is validated: that path gets the
-    # same mask from As alone (fused_peaks.try_mask_nbr).
     need_amax = not fused_peaks.nbr_ready(As, iC2_flat, nC2, nt, nt0)
     if not fused_detect.try_fill(B, weigh, iC, iC2_flat, nC2, Nfilt,
                                  As, imaxs, Amaxs, eager_fill,
                                  need_amax=need_amax):
-        stock_fill()
+        eager_fill()
 
-    # Peak selection, neighbour max taken last (see fused_peaks.py): pool As
-    # in time (Van Herk prefix/suffix), then take the max over the nC2
-    # neighbours only in blocks that hold a candidate, emitting compact (k, t)
-    # coordinates directly without materialising/scanning a full bool mask.
-    xy = fused_peaks.try_peaks_nbr(As, Amaxs, iC2_flat, nC2, nt, nt0,
-                                   ops['Th_universal'], scratch=scratch)
+    xy = fused_peaks.try_peaks_nbr(
+        As, Amaxs, iC2_flat, nC2, nt, nt0, ops['Th_universal'], scratch=scratch
+    )
     if xy is None:
-        mask = fused_peaks.try_mask_nbr(As, Amaxs, iC2_flat, nC2, nt, nt0,
-                                        ops['Th_universal'])
-        if mask is None:
-            mask = fused_peaks.try_mask(As, Amaxs, nt, nt0, ops['Th_universal'])
-        if mask is None:
-            Amaxs[:,:nt] = 0
-            Amaxs[:,-nt:] = 0
-            Amaxs  = max_pool1d(Amaxs.unsqueeze(0), (2*nt0+1), stride = 1, padding = nt0).squeeze(0)
-            mask = torch.logical_and(Amaxs==As, As > ops['Th_universal'])
+        Amaxs[:, :nt] = 0
+        Amaxs[:, -nt:] = 0
+        Amaxs = max_pool1d(Amaxs.unsqueeze(0), 2 * nt0 + 1, stride=1, padding=nt0).squeeze(0)
+        mask = torch.logical_and(Amaxs == As, As > ops['Th_universal'])
         xy = mask.nonzero()
-    imax = imaxs[xy[:,0], xy[:,1]]
-    amp = As[xy[:,0], xy[:,1]]
+    imax = imaxs[xy[:, 0], xy[:, 1]]
+    amp = As[xy[:, 0], xy[:, 1]]
 
     ssign = imax.sign()
     imax = imax.abs()-1

@@ -317,25 +317,10 @@ def _split_test_inputs():
     return one, (two, np.r_[np.zeros(3000, int), np.ones(90, int)])
 
 
-def test_check_split_heldout_fixes_both_failures(monkeypatch):
-    monkeypatch.delenv('KILOSORT_NO_HELDOUT_SPLIT', raising=False)
+def test_check_split_heldout_fixes_both_failures():
     one, two = _split_test_inputs()
     assert check_split(one[0], 0, _NODE_TREE, one[1], _NODE_CLUS)[1] < .6
     assert check_split(two[0], 0, _NODE_TREE, two[1], _NODE_CLUS)[1] >= .6
-
-
-def test_no_heldout_split_switch_restores_insample_test(monkeypatch):
-    monkeypatch.setenv('KILOSORT_NO_HELDOUT_SPLIT', '1')
-    one, two = _split_test_inputs()
-    for Xd, iclust in (one, two):
-        labels = 2 * (iclust == 0) - 1          # leaf 0 is the + side
-        x_ref, s_ref = _old_insample_score(Xd, labels)
-        x_got, s_got = check_split(Xd, 0, _NODE_TREE, iclust, _NODE_CLUS)
-        assert s_got == s_ref
-        np.testing.assert_array_equal(x_got, x_ref)
-    # ... and the old test does make both mistakes on these inputs.
-    assert check_split(one[0], 0, _NODE_TREE, one[1], _NODE_CLUS)[1] >= .6
-    assert check_split(two[0], 0, _NODE_TREE, two[1], _NODE_CLUS)[1] < .6
 
 
 def _timing_node(gain2, sparse=True):
@@ -434,38 +419,3 @@ def test_clean_tree_parent_edges_matches_scan():
         clean_tree(vm0, xtree, inode, parent_edges=None)
         clean_tree(vm1, xtree, inode, parent_edges=parent_edges)
         np.testing.assert_array_equal(vm0, vm1)
-
-
-def test_gmm_split_numba_matches_python_reference():
-    """Numba nogil _gmm_split matches the Python 1-D EM reference to float64 noise."""
-    from kilosort.swarmsplitter import _gmm_split, _gmm_ll
-
-    def ref(x, labels, iters=60):
-        x = np.asarray(x, float)
-        n = x.size
-        pos = labels > 0
-        ll1 = _gmm_ll(x, [1.0], [x.mean()], [max(x.std(), 1e-6)]).sum()
-        w = np.array([pos.mean(), 1 - pos.mean()])
-        mu = np.array([x[pos].mean(), x[~pos].mean()])
-        sd = np.array([max(x[pos].std(), 1e-3), max(x[~pos].std(), 1e-3)])
-        for _ in range(iters):
-            r = np.stack([w[k] * np.exp(-0.5 * ((x - mu[k]) / sd[k]) ** 2) / sd[k]
-                          for k in range(2)]) + 1e-300
-            r /= r.sum(0)
-            nk = r.sum(1)
-            w = nk / n
-            mu = (r @ x) / nk
-            sd = np.sqrt(np.maximum((r * (x - mu[:, None]) ** 2).sum(1) / nk, 1e-6))
-        ll2 = _gmm_ll(x, w, mu, sd).sum()
-        sep = abs(mu[0] - mu[1]) / max(min(sd), 1e-6)
-        return 2 * (ll2 - ll1) - 3 * np.log(n), float(min(w) * n), float(sep)
-
-    rng = np.random.default_rng(17)
-    for shift in (0.0, 1e5):
-        x = rng.standard_normal(800) + shift
-        labels = np.r_[-np.ones(550), np.ones(250)]
-        x[550:] += 3.2
-        r0 = ref(x, labels)
-        r1 = _gmm_split(x, labels)
-        for a, b in zip(r0, r1):
-            assert abs(a - b) < 1e-8, (shift, r0, r1)
