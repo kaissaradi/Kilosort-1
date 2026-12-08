@@ -383,3 +383,30 @@ def test_compute_spike_positions_identity_on_normal_weights():
     exp_y = (yc0 * tmass).sum(1).numpy()
     np.testing.assert_allclose(xs, exp_x, rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(ys, exp_y, rtol=1e-5, atol=1e-5)
+
+
+def test_make_pc_features_isolates_clusters_sharing_a_template():
+    """After resplit / collision resolution, two clusters can share one peel template.
+    make_pc_features must rank channels per cluster and never corrupt tF across clusters."""
+    ops = _synthetic_ops_pc_features(n_channels=8, n_templates=2, nearest_chans=4, seed=5)
+    # Force template 0's local channels to be [0, 1, 2, 3]
+    ops['iU'] = torch.tensor([0, 4], dtype=torch.long)
+    ops['iCC'][:, 0] = torch.tensor([0, 1, 2, 3], dtype=torch.long)
+
+    # 10 spikes in cluster 0 (strongest on ch 2 -> slot 2) and 10 spikes in cluster 1
+    # (strongest on ch 1 -> slot 1), BOTH peeled with template 0!
+    spike_templates = np.zeros(20, dtype=np.int64)
+    spike_clusters = np.r_[np.zeros(10, dtype=np.int32), np.ones(10, dtype=np.int32)]
+    tF = torch.zeros((20, 4, 3), dtype=torch.float32)
+    tF[:10, 2, 0] = 10.0   # cluster 0 peaks on ch 2
+    tF[:10, 0, 0] = 3.0
+    tF[10:, 1, 0] = 12.0   # cluster 1 peaks on ch 1
+    tF[10:, 3, 0] = 4.0
+
+    out, ind = make_pc_features(ops, spike_templates, spike_clusters, tF.clone())
+    # Cluster 0's top channel must be ch 2; cluster 1's top channel must be ch 1
+    assert int(ind[0, 0]) == 2
+    assert int(ind[1, 0]) == 1
+    # Out shape is (n_spikes, n_pcs, n_chans): top channel slot 0 holds 10.0 and 12.0
+    assert torch.allclose(out[:10, 0, 0], torch.full((10,), 10.0))
+    assert torch.allclose(out[10:, 0, 0], torch.full((10,), 12.0))

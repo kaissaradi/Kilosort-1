@@ -1,33 +1,4 @@
-"""Resolve "collision units": a unit that is the sum of two neighbouring units.
-
-When two neighbouring neurons fire within a fraction of a millisecond, the
-summed waveform is a consistent shape of its own. The template-matching peel
-explains such an event with ONE template, so one spike is recorded where two
-neurons fired, and the final clustering groups these events into a unit of
-their own. Both neurons lose those spikes. On hybrid ground truth
-(rat 2026-10-15-0/data001, injected pairs 60 um apart) this cost 25-50 % of
-the spikes that fall within 0.25 ms of the partner's spike.
-
-`resolve_collision_units` runs after the final merges. It finds each such
-unit C and its pair (A, B), gives every C spike to A and to B at the fitted
-shifts, and removes C.
-
-A unit C is a collision unit when ALL of these hold, for some neighbours A, B:
-  * C's mean waveform is fitted by shift(A) + shift(B) (least squares,
-    |shift| <= MAX_SHIFT) with R2 >= R2_MIN and both weights in [W_LO, W_HI];
-  * no single shifted neighbour fits C within GAIN of that R2;
-  * fewer than PRESENT of C's spikes have a spike of A, or of B, where the
-    fit puts it (the pair's spikes are missing exactly at C's events);
-  * C has fewer than SIZE x min(n_A, n_B) spikes: a pair cannot collide more
-    often than its rarer member fires. This keeps a real neuron whose shape
-    happens to resemble two neighbours.
-
-`drop_collision_templates` applies the waveform rules to the templates given
-to the peel and removes the sum templates there. That is the main fix: the
-first clustering makes one sum template per lag, and the peel gave each
-collision to such a template (traced on the hybrids, 2026-11-12). The final
-step stays for the collision units that still form in the final clustering.
-"""
+"""Detect and resolve two-neuron summed collision templates and units."""
 import logging
 import os
 
@@ -325,14 +296,18 @@ def resolve_collision_units(ops, Wall, clu, st, tF):
     for f in found:
         r = rows[f['unit']]
         t = times[r]
-        in_a = has_spike(f['a'], t + f['shift_a'])
-        in_b = has_spike(f['b'], t + f['shift_b'])
-        # the row itself becomes A's spike
+        ta_add = t + f['shift_a']
+        tb_add = t + f['shift_b']
+        in_a = has_spike(f['a'], ta_add)
+        in_b = has_spike(f['b'], tb_add)
         new_lab[r] = f['a']
-        st[r, 0] += f['shift_a']
+        st[r, 0] = ta_add
         drop[r[in_a]] = True
-        # a copy becomes B's spike
+        if (~in_a).any():
+            trains[f['a']] = np.sort(np.r_[trains[f['a']], ta_add[~in_a]])
         rb = r[~in_b]
+        if rb.size:
+            trains[f['b']] = np.sort(np.r_[trains[f['b']], tb_add[~in_b]])
         copy_rows.append(rb)
         copy_lab.append(np.full(rb.size, f['b'], dtype=np.int64))
         copy_shift.append(np.full(rb.size, f['shift_b'] - f['shift_a']))

@@ -642,8 +642,12 @@ def save_to_phy(st, clu, tF, Wall, probe, ops, imin, results_dir=None,
     from kilosort import axonal_copies
     if not axonal_copies.disabled():
         tic_ax = time.time()
+        ax_main = ops.get('same_neuron_main')
+        if ax_main is not None and len(ax_main) != templates.shape[0]:
+            ax_main = None
         table, copy_side = axonal_copies.copy_pairs(
-            spike_times, spike_clusters, templates, channel_positions, fs=ops['fs'])
+            spike_times, spike_clusters, templates, channel_positions,
+            fs=ops['fs'], main=ax_main)
         ks_labels = axonal_copies.write_tables(results_dir, table, copy_side, ks_labels)
         ops['axonal_label'] = dict(done=True, n_copy_pairs=len(table),
                                    n_labelled=len(copy_side),

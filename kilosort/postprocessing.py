@@ -137,14 +137,8 @@ def make_pc_features(ops, spike_templates, spike_clusters, tF):
     # get_data_cpu casts PID on every call; with ~1000 clusters that re-converted
     # the full n_spikes vector ~1000 times. get_data_cpu already skips the cast
     # when handed a long tensor, so this is the same values by construction.
-    # Measured at ~39% of make_pc_features, ~1% of a production sort.
     spike_templates_np = np.asarray(spike_templates, dtype=np.int64)
     spike_templates_t = torch.as_tensor(spike_templates_np, dtype=torch.long)
-    # Pre-group spike indices by template once so get_data_cpu does not scan
-    # the entire spike vector (up to 80M+ spikes) once per cluster.
-    tmpl_groups = group_indices_by_label(spike_templates_np)
-    # Size feature_ind by max label + 1 so gapped ids (0,2,5) do not IndexError.
-    # Contiguous 0..K-1 (normal export path) → shape (K, n_chans) as before.
     if groups:
         max_label = max(groups.keys())
         n_rows = max_label + 1 if max_label >= 0 else len(groups)
@@ -153,47 +147,30 @@ def make_pc_features(ops, spike_templates, spike_clusters, tF):
     feature_ind = np.zeros((n_rows, n_chans), dtype=np.uint32)
 
     for i, idxs in groups.items():
-        if i < 0 or i >= n_rows:
-            # Negative / out-of-range labels: skip rather than crash Phy export.
+        if i < 0 or i >= n_rows or len(idxs) == 0:
             continue
-        # Get templates associated with cluster (often just 1)
         iunq = np.unique(spike_templates_np[idxs])
-        # Boolean mask over templates (not spikes) for get_data_cpu
         ix = torch.zeros(n_templates, dtype=torch.bool)
         ix[iunq] = True
-        parts = [tmpl_groups[int(t)] for t in iunq if int(t) in tmpl_groups]
-        if not parts:
-            continue
-        if len(parts) == 1:
-            igood_arr = parts[0]
-        else:
-            igood_arr = np.sort(np.concatenate(parts))
-        # Get PC features for all spikes detected with those templates (Xd),
-        # and the indices in tF where those spikes occur (igood).
+        igood_t = torch.as_tensor(idxs, dtype=torch.long)
         Xd, igood, ichan = get_data_cpu(
             ops, xy, iC, spike_templates_t, tF, None, None,
             dmin=ops['dmin'], dminx=ops['dminx'], ix=ix, merge_dim=False,
-            igood=torch.as_tensor(igood_arr, dtype=torch.long),
-            )
-        # Cluster with no matching templates/channels: skip rather than crash
-        # Phy export on edge-case remaps.
+            igood=igood_t,
+        )
         if Xd is None or igood is None or len(igood) == 0:
             continue
 
-        # Take mean of features across spikes, find channels w/ largest norm
         spike_mean = Xd.mean(0)
         chan_norm = torch.linalg.norm(spike_mean, dim=1)
-        sorted_chans, ind = torch.sort(chan_norm, descending=True)
-        # Local neighborhood can be narrower than nearest_chans (sparse probes /
-        # merged multi-template clusters). Clamp so we never IndexError; pad
-        # feature_ind with zeros for unused slots (Phy-safe).
+        _, ind = torch.sort(chan_norm, descending=True)
         n_use = min(int(n_chans), int(Xd.shape[1]), int(ind.numel()))
         if n_use <= 0:
             continue
         tF[igood, :n_use] = Xd[:, ind[:n_use], :]
+        if n_use < tF.shape[1]:
+            tF[igood, n_use:] = 0
         feature_ind[i, :n_use] = ichan[ind[:n_use]].cpu().numpy()
 
-    # Swap last 2 dimensions to get ordering Phy expects
     tF = torch.permute(tF, (0, 2, 1))
-
     return tF, feature_ind
