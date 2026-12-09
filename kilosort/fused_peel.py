@@ -26,20 +26,29 @@ if _HAVE_TRITON:
     @triton.jit
     def _scatter_sub_kernel(
             OUT_ptr, SRC_ptr, POS_ptr, YI_ptr, AMP_ptr,
-            n_row, n_t, off0, NT,
+            LUT_ptr, NLIVE_ptr,
+            n_row, n_t, off0, NT, sLUT,
             sO0, sO1,
             sS_y, sS_r, sS_t,
             sP, sY, sA,
-            BLOCK_R: tl.constexpr, BLOCK_T: tl.constexpr):
+            BLOCK_R: tl.constexpr, BLOCK_T: tl.constexpr,
+            USE_LUT: tl.constexpr):
         s = tl.program_id(0).to(tl.int64)
-        offs_r = (tl.program_id(1) * BLOCK_R + tl.arange(0, BLOCK_R)).to(tl.int64)
+        k = tl.program_id(1)
+        y = tl.load(YI_ptr + s * sY).to(tl.int64)
+        if USE_LUT:
+            if k >= tl.load(NLIVE_ptr + y):
+                return
+            tile = tl.load(LUT_ptr + y * sLUT + k).to(tl.int64)
+        else:
+            tile = k.to(tl.int64)
+
+        offs_r = tile * BLOCK_R + tl.arange(0, BLOCK_R).to(tl.int64)
         offs_t = tl.arange(0, BLOCK_T).to(tl.int64)
         mask = (offs_r[:, None] < n_row) & (offs_t[None, :] < n_t)
 
         p = tl.load(POS_ptr + s * sP).to(tl.int64)
-        y = tl.load(YI_ptr + s * sY).to(tl.int64)
         a = tl.load(AMP_ptr + s * sA)
-
         src = tl.load(SRC_ptr + y * sS_y + offs_r[:, None] * sS_r + offs_t[None, :] * sS_t,
                       mask=mask, other=0.0)
         col = p + off0 + offs_t
@@ -49,37 +58,6 @@ if _HAVE_TRITON:
         v = a * src
         o = tl.load(out_ptr, mask=cmask, other=0.0)
         tl.store(out_ptr, o - v, mask=cmask)
-
-    @triton.jit
-    def _scatter_sub_lut_kernel(
-            OUT_ptr, SRC_ptr, POS_ptr, YI_ptr, AMP_ptr,
-            LUT_ptr, NLIVE_ptr,
-            n_row, n_t, off0, NT, sLUT,
-            sO0, sO1,
-            sS_y, sS_r, sS_t,
-            sP, sY, sA,
-            BLOCK_R: tl.constexpr, BLOCK_T: tl.constexpr):
-        s = tl.program_id(0).to(tl.int64)
-        k = tl.program_id(1)
-        y = tl.load(YI_ptr + s * sY).to(tl.int64)
-        if k < tl.load(NLIVE_ptr + y):
-            tile = tl.load(LUT_ptr + y * sLUT + k).to(tl.int64)
-            offs_r = tile * BLOCK_R + tl.arange(0, BLOCK_R).to(tl.int64)
-            offs_t = tl.arange(0, BLOCK_T).to(tl.int64)
-            mask = (offs_r[:, None] < n_row) & (offs_t[None, :] < n_t)
-
-            p = tl.load(POS_ptr + s * sP).to(tl.int64)
-            a = tl.load(AMP_ptr + s * sA)
-            src = tl.load(SRC_ptr + y * sS_y + offs_r[:, None] * sS_r + offs_t[None, :] * sS_t,
-                          mask=mask, other=0.0)
-
-            col = p + off0 + offs_t
-            cmask = mask & ((col[None, :] >= 0) & (col[None, :] < NT))
-            out_ptr = OUT_ptr + offs_r[:, None] * sO0 + col[None, :] * sO1
-
-            v = a * src
-            o = tl.load(out_ptr, mask=cmask, other=0.0)
-            tl.store(out_ptr, o - v, mask=cmask)
 
 
 def _build_tile_lut(src, block_r):
@@ -121,44 +99,27 @@ def _get_tile_lut(src, block_r=None):
     return lut
 
 
-def _next_pow2(n):
-    p = 1
-    while p < n:
-        p *= 2
-    return p
-
-
-def _scatter_sub(out, src, pos, yi, amp, off0):
+def _scatter_sub(out, src, pos, yi, amp, off0, use_lut=False):
     n_spk = pos.shape[0]
     if n_spk == 0:
         return
     n_row, n_t = src.shape[1], src.shape[2]
-    _scatter_sub_kernel[(n_spk, triton.cdiv(n_row, BLOCK_R))](
-        out, src, pos, yi, amp,
-        n_row, n_t, off0, out.shape[1],
-        out.stride(0), out.stride(1),
-        src.stride(0), src.stride(1), src.stride(2),
-        pos.stride(0), yi.stride(0), amp.stride(0),
-        BLOCK_R=BLOCK_R, BLOCK_T=_next_pow2(n_t),
-        num_warps=4, num_stages=1, enable_fp_fusion=False
-    )
-
-
-def _scatter_sub_lut(out, src, pos, yi, amp, off0):
-    n_spk = pos.shape[0]
-    if n_spk == 0:
-        return
-    tile_lut, n_live, maxt = _get_tile_lut(src)
-    if maxt == 0:
-        return
-    n_row, n_t = src.shape[1], src.shape[2]
-    _scatter_sub_lut_kernel[(n_spk, maxt)](
+    if use_lut:
+        tile_lut, n_live, grid_y = _get_tile_lut(src)
+        if grid_y == 0:
+            return
+        s_lut = tile_lut.stride(0)
+    else:
+        tile_lut = n_live = pos
+        grid_y = triton.cdiv(n_row, BLOCK_R)
+        s_lut = 0
+    _scatter_sub_kernel[(n_spk, grid_y)](
         out, src, pos, yi, amp, tile_lut, n_live,
-        n_row, n_t, off0, out.shape[1], tile_lut.stride(0),
+        n_row, n_t, off0, out.shape[1], s_lut,
         out.stride(0), out.stride(1),
         src.stride(0), src.stride(1), src.stride(2),
         pos.stride(0), yi.stride(0), amp.stride(0),
-        BLOCK_R=BLOCK_R, BLOCK_T=_next_pow2(n_t),
+        BLOCK_R=BLOCK_R, BLOCK_T=triton.next_power_of_2(n_t), USE_LUT=use_lut,
         num_warps=4, num_stages=1, enable_fp_fusion=False
     )
 
@@ -184,8 +145,8 @@ def _fused_phase(Xres, B, iX, iY, amp, U_time, ctc_p, nt, j, n):
 
 def _lut_phase(Xres, B, iX, iY, amp, U_time, ctc_p, nt, j, n):
     pos, yi, a = iX[j::n, 0], iY[j::n, 0], amp[j::n, 0]
-    _scatter_sub_lut(Xres, U_time, pos, yi, a, -(nt // 2))
-    _scatter_sub_lut(B, ctc_p, pos, yi, a, -nt)
+    _scatter_sub(Xres, U_time, pos, yi, a, -(nt // 2), use_lut=True)
+    _scatter_sub(B, ctc_p, pos, yi, a, -nt, use_lut=True)
 
 
 def _eligible(Xres, B, U_time, ctc, iX):
@@ -249,7 +210,6 @@ def peel_subtract(Xres, B, iX, iY, amp, U_time, ctc, ctc_p, tiwave, trange, nt, 
             _LUT_CHOICE = False
             Xres.copy_(Xs)
             B.copy_(Bs)
-            _fused_phase(Xres, B, iX, iY, amp, U_time, ctc_p, nt, 0, n)
         del Xs, Bs
         for j in range(1, n):
             if _LUT_CHOICE:
