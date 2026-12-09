@@ -19,6 +19,74 @@ from kilosort.utils import (group_indices_by_label, log_performance,
 
 logger = logging.getLogger(__name__)
 
+try:
+    import triton
+    import triton.language as tl
+    _HAVE_TRITON = True
+except Exception:  # pragma: no cover
+    _HAVE_TRITON = False
+
+
+if _HAVE_TRITON:
+
+    @triton.jit
+    def _assign_spikes_kernel(
+            KN_ptr, ISUB_ptr, KI_ptr, KCOL_ptr, ZC_ptr, OUT_ptr,
+            n_spikes, sKN0, sKN1, scale,
+            K: tl.constexpr, USE_LAM: tl.constexpr, BLOCK: tl.constexpr):
+        """Fused zero-bufN spike-to-cluster argmax bit-identical to float64 bufN."""
+        r = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        rm = r < n_spikes
+        if USE_LAM:
+            ki_r = tl.load(KI_ptr + r, mask=rm, other=0.0).to(tl.float64)
+            best_zero_c = tl.load(ZC_ptr).to(tl.int64)
+            best_zero_k = tl.load(KCOL_ptr + best_zero_c).to(tl.float64)
+            z_c = tl.where(ki_r == 0.0, 0, best_zero_c).to(tl.int64)
+            best_score = (ki_r * best_zero_k) * (-scale)
+            best_c = z_c
+        else:
+            ki_r = tl.zeros((BLOCK,), dtype=tl.float64)
+            best_score = tl.zeros((BLOCK,), dtype=tl.float64)
+            best_c = tl.zeros((BLOCK,), dtype=tl.int64)
+
+        row_base = r * sKN0
+        for a in tl.static_range(K):
+            nb_a = tl.load(KN_ptr + row_base + a * sKN1, mask=rm, other=0).to(tl.int64)
+            c_a = tl.load(ISUB_ptr + nb_a, mask=rm, other=0).to(tl.int64)
+            if USE_LAM:
+                kc = tl.load(KCOL_ptr + c_a, mask=rm, other=0.0).to(tl.float64)
+                val = (ki_r * kc) * (-scale)
+            else:
+                val = tl.zeros((BLOCK,), dtype=tl.float64)
+            for b in tl.static_range(K):
+                nb_b = tl.load(KN_ptr + row_base + b * sKN1, mask=rm, other=0).to(tl.int64)
+                c_b = tl.load(ISUB_ptr + nb_b, mask=rm, other=0).to(tl.int64)
+                val = tl.where(c_b == c_a, val + 1.0, val)
+            take = (val > best_score) | ((val == best_score) & (c_a < best_c))
+            best_score = tl.where(take, val, best_score)
+            best_c = tl.where(take, c_a, best_c)
+
+        tl.store(OUT_ptr + r, best_c, mask=rm)
+
+
+def _assign_spikes_triton(kn, isub, ki, kN, scale, use_lam, out):
+    n_spikes, n_neigh = kn.shape
+    if use_lam:
+        zc = torch.argmin(kN)
+        kcol = kN
+        ki_arg = ki
+    else:
+        zc = isub
+        kcol = isub
+        ki_arg = isub
+    BLOCK = 256
+    _assign_spikes_kernel[(triton.cdiv(n_spikes, BLOCK),)](
+        kn, isub, ki_arg, kcol, zc, out,
+        n_spikes, kn.stride(0), kn.stride(1), float(scale),
+        K=n_neigh, USE_LAM=use_lam, BLOCK=BLOCK, num_warps=4,
+    )
+    return out
+
 
 # Query rows per chunk for the GPU kNN. Bounds the (KNN_CHUNK x n_nodes)
 # distance block: n_nodes is capped by max_sub=25000, so at 4096 this is
@@ -299,10 +367,22 @@ def cluster(Xd, iclust=None, kn=None, M=None, nskip=1, n_neigh=10, max_sub=25000
     else:
         iclust_init = iclust.clone()
 
+    use_fused_N = (
+        _HAVE_TRITON
+        and not os.environ.get('KILOSORT_NO_FUSED_CLUSTER')
+        and kn.is_cuda
+        and 1 <= n_neigh <= 32
+    )
     bufS = torch.empty((nsub, nclust), dtype=torch.float64, device=device)
-    bufN = torch.empty((n_spikes, nclust), dtype=torch.float64, device=device)
     ones_e = torch.ones(n_spikes * n_neigh, dtype=torch.float64, device=device)
-    rows_off = torch.arange(n_spikes, device=device).unsqueeze(-1) * nclust
+    if use_fused_N:
+        bufN = None
+        rows_off = None
+        iclust_out = torch.empty(n_spikes, dtype=torch.int64, device=device)
+    else:
+        bufN = torch.empty((n_spikes, nclust), dtype=torch.float64, device=device)
+        rows_off = torch.arange(n_spikes, device=device).unsqueeze(-1) * nclust
+        iclust_out = None
 
     use_lam = (lam > 0) and (float(m) != 0)
     scale = (lam / m) if use_lam else 0.0
@@ -315,10 +395,13 @@ def cluster(Xd, iclust=None, kn=None, M=None, nskip=1, n_neigh=10, max_sub=25000
         _counts_into(bufS, idxS, ones_e, kj if use_lam else None, kN, scale)
         isub = torch.argmax(bufS, 1)
 
-        idxN = (rows_off + isub[kn]).flatten()
         kN = torch.bincount(isub, minlength=nclust).double() if use_lam else None
-        _counts_into(bufN, idxN, ones_e, ki if use_lam else None, kN, scale)
-        iclust = torch.argmax(bufN, 1)
+        if use_fused_N:
+            iclust = _assign_spikes_triton(kn, isub, ki, kN, scale, use_lam, iclust_out)
+        else:
+            idxN = (rows_off + isub[kn]).flatten()
+            _counts_into(bufN, idxN, ones_e, ki if use_lam else None, kN, scale)
+            iclust = torch.argmax(bufN, 1)
 
         if can_exit and (t + 1) % CHECK_EVERY == 0:
             if prev is not None and torch.equal(prev, iclust):
@@ -329,7 +412,8 @@ def cluster(Xd, iclust=None, kn=None, M=None, nskip=1, n_neigh=10, max_sub=25000
         logger.debug(f'isub: {isub.nbytes / (2**20):.2f} MB, shape: {isub.shape}')
         log_performance(logger, header='clustering_qr.cluster, after isub loop')
 
-    del bufN
+    if bufN is not None:
+        del bufN
     _, iclust = torch.unique(iclust, return_inverse=True)
     nclust = int(iclust.max()) + 1
 
