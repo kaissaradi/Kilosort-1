@@ -156,19 +156,19 @@ def _parse_header_bytes(buf: Union[bytes, bytearray, memoryview]) -> dict:
 
 # --- Pack / unpack (reference + Numba) --------------------------------------
 
-def pack_samples_even(data: np.ndarray) -> np.ndarray:
-    """Pack even electrode count (e.g. 520 incl. TTL) → uint8 buffer.
-
-    Reference implementation of bin2py pack; used by tests and small writers.
-    """
-    data = np.asarray(data, dtype=np.int16)
+def _pack_rows(data: np.ndarray, odd: bool) -> np.ndarray:
+    """Pack (n_samples, n_elec) int16 → uint8 bytes (even or odd board layout)."""
     n_samples, n_elec = data.shape
-    if n_elec % 2 != 0:
-        raise ValueError('even pack requires even electrode count')
-    out = np.empty(n_samples * (3 * n_elec // 2), dtype=np.uint8)
+    out = np.empty(n_samples * bytes_per_sample(n_elec), dtype=np.uint8)
+    start_j = 1 if odd else 0
     k = 0
     for i in range(n_samples):
-        for j in range(0, n_elec, 2):
+        if odd:
+            ttl = int(data[i, 0])
+            out[k] = (ttl >> 8) & 0xFF
+            out[k + 1] = ttl & 0xFF
+            k += 2
+        for j in range(start_j, n_elec, 2):
             first = int(data[i, j]) + 2048
             second = int(data[i, j + 1]) + 2048
             out[k] = (first >> 4) & 0xFF
@@ -176,29 +176,22 @@ def pack_samples_even(data: np.ndarray) -> np.ndarray:
             out[k + 2] = second & 0xFF
             k += 3
     return out
+
+
+def pack_samples_even(data: np.ndarray) -> np.ndarray:
+    """Pack even electrode count (e.g. 520 incl. TTL) → uint8 buffer."""
+    data = np.asarray(data, dtype=np.int16)
+    if data.shape[1] % 2 != 0:
+        raise ValueError('even pack requires even electrode count')
+    return _pack_rows(data, odd=False)
 
 
 def pack_samples_odd(data: np.ndarray) -> np.ndarray:
     """Pack odd electrode count (e.g. 513 incl. TTL) → uint8 buffer."""
     data = np.asarray(data, dtype=np.int16)
-    n_samples, n_elec = data.shape
-    if n_elec % 2 == 0:
+    if data.shape[1] % 2 == 0:
         raise ValueError('odd pack requires odd electrode count')
-    out = np.empty(n_samples * (2 + (n_elec - 1) * 3 // 2), dtype=np.uint8)
-    k = 0
-    for i in range(n_samples):
-        ttl = int(data[i, 0])
-        out[k] = (ttl >> 8) & 0xFF
-        out[k + 1] = ttl & 0xFF
-        k += 2
-        for j in range(1, n_elec, 2):
-            first = int(data[i, j]) + 2048
-            second = int(data[i, j + 1]) + 2048
-            out[k] = (first >> 4) & 0xFF
-            out[k + 1] = ((first & 0xF) << 4) | ((second >> 8) & 0xF)
-            out[k + 2] = second & 0xFF
-            k += 3
-    return out
+    return _pack_rows(data, odd=True)
 
 
 def pack_samples(data: np.ndarray) -> np.ndarray:
@@ -276,9 +269,9 @@ def unpack_samples_python(buf: np.ndarray, n_samples: int,
     return out
 
 
-def unpack_samples(buf: np.ndarray, n_samples: int, n_elec: int,
-                   out: Optional[np.ndarray] = None) -> np.ndarray:
-    """Unpack packed Litke bytes → (n_samples, n_elec) int16 (Numba)."""
+def _prepare_unpack(buf: np.ndarray, n_samples: int, n_elec: int,
+                    out_shape: tuple, out: Optional[np.ndarray]):
+    """Validate packed buffer size and allocate/validate int16 output array."""
     buf = np.ascontiguousarray(buf, dtype=np.uint8).ravel()
     need = n_samples * bytes_per_sample(n_elec)
     if buf.size < need:
@@ -287,9 +280,16 @@ def unpack_samples(buf: np.ndarray, n_samples: int, n_elec: int,
             f'{n_samples} samples × {n_elec} electrodes'
         )
     if out is None:
-        out = np.empty((n_samples, n_elec), dtype=np.int16)
-    elif out.shape != (n_samples, n_elec) or out.dtype != np.int16:
-        raise ValueError('out must be int16 with shape (n_samples, n_elec)')
+        out = np.empty(out_shape, dtype=np.int16)
+    elif out.shape != out_shape or out.dtype != np.int16:
+        raise ValueError(f'out must be int16 with shape {out_shape}')
+    return buf, out
+
+
+def unpack_samples(buf: np.ndarray, n_samples: int, n_elec: int,
+                   out: Optional[np.ndarray] = None) -> np.ndarray:
+    """Unpack packed Litke bytes → (n_samples, n_elec) int16 (Numba)."""
+    buf, out = _prepare_unpack(buf, n_samples, n_elec, (n_samples, n_elec), out)
     if n_elec % 2 == 0:
         _unpack_even_numba(buf, n_samples, n_elec, out)
     else:
@@ -350,20 +350,7 @@ def unpack_samples_drop_ttl(buf: np.ndarray, n_samples: int, n_elec: int,
     """
     if n_elec < 2:
         raise ValueError('drop_ttl unpack requires n_elec >= 2')
-    buf = np.ascontiguousarray(buf, dtype=np.uint8).ravel()
-    need = n_samples * bytes_per_sample(n_elec)
-    if buf.size < need:
-        raise ValueError(
-            f'buffer has {buf.size} bytes, need {need} for '
-            f'{n_samples} samples × {n_elec} electrodes'
-        )
-    n_out = n_elec - 1
-    if out is None:
-        out = np.empty((n_samples, n_out), dtype=np.int16)
-    elif out.shape != (n_samples, n_out) or out.dtype != np.int16:
-        raise ValueError(
-            f'out must be int16 with shape (n_samples, {n_out})'
-        )
+    buf, out = _prepare_unpack(buf, n_samples, n_elec, (n_samples, n_elec - 1), out)
     if n_elec % 2 == 0:
         _unpack_even_drop_ttl_numba(buf, n_samples, n_elec, out)
     else:
@@ -403,17 +390,7 @@ def unpack_ttl(buf: np.ndarray, n_samples: int, n_elec: int,
     full (n_samples, n_elec) matrix — important for full-recording TTL export
     on memory-constrained hosts (~18 GiB avoided on 519-ch data000).
     """
-    buf = np.ascontiguousarray(buf, dtype=np.uint8).ravel()
-    need = n_samples * bytes_per_sample(n_elec)
-    if buf.size < need:
-        raise ValueError(
-            f'buffer has {buf.size} bytes, need {need} for '
-            f'{n_samples} samples × {n_elec} electrodes'
-        )
-    if out is None:
-        out = np.empty(n_samples, dtype=np.int16)
-    elif out.shape != (n_samples,) or out.dtype != np.int16:
-        raise ValueError('out must be int16 with shape (n_samples,)')
+    buf, out = _prepare_unpack(buf, n_samples, n_elec, (n_samples,), out)
     if n_elec % 2 == 0:
         _unpack_ttl_even_numba(buf, n_samples, n_elec, out)
     else:

@@ -134,25 +134,8 @@ def neigh_mat(Xd, nskip=1, n_neigh=10, max_sub=25000, device=None):
 
 
 def Mstats(M, device=torch.device('cuda')):
-    m = M.sum()
-    ki = np.array(M.sum(1)).flatten()
-    kj = np.array(M.sum(0)).flatten()
-    # All-zero adjacency (e.g. single spike after self-edges removed) used to
-    # produce 0/0 → NaN and poison hierarchical prepare.
-    ki_sum = float(ki.sum())
-    kj_sum = float(kj.sum())
-    if ki_sum <= 0 or kj_sum <= 0 or float(m) == 0:
-        ki = np.zeros_like(ki, dtype=np.float64)
-        kj = np.zeros_like(kj, dtype=np.float64)
-        m = 0.0
-    else:
-        ki = m * ki / ki_sum
-        kj = m * kj / kj_sum
-
-    ki = torch.from_numpy(ki).to(device)
-    kj = torch.from_numpy(kj).to(device)
-    
-    return m, ki, kj
+    m, ki, kj = hierarchical.Mstats(M)
+    return m, torch.from_numpy(ki).to(device), torch.from_numpy(kj).to(device)
 
 
 # Convergence is tested every this many iterations in cluster(). The test

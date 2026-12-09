@@ -6,6 +6,7 @@ from scipy.ndimage import gaussian_filter
 import torch
 
 from kilosort import spikedetect
+from kilosort.preprocessing import kernel2D_torch
 
 
 def bin_spikes(ops, st):
@@ -175,11 +176,6 @@ def align_block2(F, ysamp, ops, device=torch.device('cuda')):
 def kernelD(x, y, sig = 1):    
     ds = (x[:,np.newaxis] - y)
     Kn = np.exp(-ds**2 / (2*sig**2))
-    return Kn
-    
-def kernel2D_torch(x, y, sig = 1):    
-    ds = ((x.unsqueeze(1) - y)**2).sum(-1)
-    Kn = torch.exp(-ds / (2*sig**2))
     return Kn
 
 def kernel2D(x, y, sig = 1):
