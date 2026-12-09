@@ -1,4 +1,48 @@
-"""Unsupervised impure-cluster re-splitter using disjoint sample-split inference."""
+"""Unsupervised impure-cluster re-splitter.
+
+Why
+---
+Kilosort4's graph clustering (`clustering_qr.run`) operates on a fixed-size
+random subsample (`Xsub`) per spatial centre after unit-norm feature
+normalisation, and `swarmsplitter` only tests splits across boundaries that
+Leiden leaves already proposed. When a small neuron (e.g. ~80-150 spikes in a
+50,000-spike centre, <1 expected node in `Xsub`) or a neighbouring amplitude-
+distinct neuron lands inside one Leiden leaf, no boundary exists for the tree
+to test and two distinct neurons survive as one impure unit.
+
+Rule
+----
+For each unit `u` (recursively up to `MAX_DEPTH = 2`), align its `tF` features
+onto the *intersection* of channels covered by every major peel template in
+`u` (no zero-padding across mismatched channel sets, so multi-template units
+on drifting probes are never split at template boundaries). Project onto the
+top 4 PCs of the aligned unnormalised features, fit a 2-component Gaussian
+mixture, and accept the binary split `(A, B)` only when ALL safety guards and
+at least one positive separation rule hold:
+
+  Safety guards (never over-split one clean neuron):
+    1. Both halves have at least `MIN_MINOR` spikes.
+    2. Temporal overlap: 10-bin time histograms of A and B have cosine
+       similarity >= `MIN_TIME_COS` (rejects slow drift changeovers).
+    3. Held-out 2-fold ridge projection (`swarmsplitter._size_aware_split`)
+       passes BIC + size + separation.
+    4. No cross-refractory dip: vetoed if `exp >= DIP_VETO_MIN_EXP` and
+       `obs <= DIP_RATIO * exp` and `Poisson(X <= obs | exp) <= DIP_VETO_P`.
+
+  Positive split rules (at least one must hold):
+    * Rule 1 (distinct waveform): held-out d' >= `RULE1_DP` and lag-aligned
+      waveform cosine (reconstructed via `wPCA`, |lag| <= `MAX_LAG`) <
+      `RULE1_MAX_COS` (same 0.85 threshold as `same_neuron.EI_COS`).
+    * Rule 2 (refractory-proven mixture): held-out d' >= `RULE2_DP` and
+      `exp >= same_neuron.MIN_EXP` and `obs > RULE2_MIN_RATIO * exp` (the two
+      halves fire into each other's refractory period).
+
+Runs immediately before `same_neuron.find_merges`, so any split whose true
+full-array whitened EIs match (`EI_COS >= 0.85`) is automatically checked and
+re-merged by `same_neuron`.
+
+Check-only switch: `KILOSORT_NO_RESPLIT=1` skips this step.
+"""
 import logging
 import os
 import time
@@ -10,7 +54,7 @@ from scipy.stats import poisson
 from sklearn.mixture import GaussianMixture
 
 from kilosort import same_neuron
-from kilosort.swarmsplitter import _gmm_split, _ridge_direction, _SPLIT_MIN_SEP
+from kilosort.swarmsplitter import heldout_projection, _size_aware_split
 
 logger = logging.getLogger(__name__)
 
@@ -22,19 +66,16 @@ SUBSAMPLE_EVAL = 2000
 SCREEN_MAX = 4000
 PREDICT_CHUNK = 16384
 K_PCS = 4
-RIDGE_PCS = 16
 MAX_LAG = 4
 MIN_COMMON_CHANS = 4
 MIN_TEMPLATE_FRAC = 0.02
 MIN_TIME_COS = 0.30
-DRIFT_DP_MAX = 1.25
 DIP_VETO_MIN_EXP = 4.0
 DIP_VETO_P = 0.01
 RULE1_DP = 3.0
 RULE1_MAX_COS = 0.85
 RULE2_DP = 2.0
 RULE2_MIN_RATIO = 0.50
-RULE2_REFRAC_ALPHA = 0.02
 
 
 def disabled():
@@ -70,14 +111,22 @@ def _lag_aligned_wcos(m0_pc, m1_pc, wPCA, max_lag=MAX_LAG):
     T = w0.shape[1]
     best = -1.0
     for l in range(-max_lag, max_lag + 1):
-        c = float((w0[:, l:] * w1[:, :T - l]).sum() if l >= 0 else (w0[:, :T + l] * w1[:, -l:]).sum()) / denom
+        if l >= 0:
+            c = float((w0[:, l:] * w1[:, :T - l]).sum()) / denom
+        else:
+            c = float((w0[:, :T + l] * w1[:, -l:]).sum()) / denom
         if c > best:
             best = c
     return best
 
 
 def _common_channel_plan(chs_u, iCC, nC):
-    """Build channel-alignment plan purely from `chs_u` without reading `tF`."""
+    """Build channel-alignment plan purely from `chs_u` without reading `tF`.
+
+    Returns None if fewer than MIN_COMMON_CHANS overlap across major templates,
+    else (plan_dict, covered_mask). `plan_dict` is None when all spikes share
+    one template channel (direct pass-through with zero scatter).
+    """
     n = chs_u.size
     uc, cc = np.unique(chs_u, return_counts=True)
     if uc.size == 1:
@@ -103,8 +152,9 @@ def _common_channel_plan(chs_u, iCC, nC):
         slots = ch_to_slot[iCC[:, cid_i]]
         valid = np.flatnonzero(slots >= 0)
         dst = slots[valid]
+        is_cov = (valid.size == k_ch)
         per_cid[cid_i] = (valid, dst)
-        if valid.size == k_ch:
+        if is_cov:
             covered[chs_u == c_id] = True
     return {'k_ch': k_ch, 'per_cid': per_cid}, covered
 
@@ -114,8 +164,9 @@ def _align_rows(Xu_sub, chs_sub, plan):
     if plan is None:
         return Xu_sub
     m, _, nPC = Xu_sub.shape
-    Xa = np.zeros((m, plan['k_ch'], nPC), dtype=np.float32)
+    k_ch = plan['k_ch']
     per_cid = plan['per_cid']
+    Xa = np.zeros((m, k_ch, nPC), dtype=np.float32)
     for c_id in np.unique(chs_sub):
         valid, dst = per_cid[int(c_id)]
         if valid.size == 0:
@@ -125,35 +176,21 @@ def _align_rows(Xu_sub, chs_sub, plan):
     return Xa
 
 
-def _assign_uncovered(Xa_un, chs_un, plan, m0_3d, m1_3d):
-    """Assign uncovered spikes using Euclidean distance on their observed slots only."""
-    out = np.zeros(len(Xa_un), dtype=np.int64)
-    per_cid = plan['per_cid']
-    for c_id in np.unique(chs_un):
-        _, dst = per_cid[int(c_id)]
-        cm = (chs_un == c_id)
-        if dst.size == 0:
-            continue
-        sub = Xa_un[cm][:, dst, :]
-        d0 = ((sub - m0_3d[dst]) ** 2).sum((1, 2))
-        d1 = ((sub - m1_3d[dst]) ** 2).sum((1, 2))
-        out[cm] = (d1 < d0).astype(np.int64)
-    return out
+def _try_split_cluster_indexed(tF_cpu, idx_u, chs_u, tu, iCC, wPCA, fs, rng):
+    """Test whether one cluster should split into two without copying full `tF_cpu[idx_u]`.
 
-
-def _time_hist_cos(t0, t1, tmin, tmax, n_bins):
-    bins = np.linspace(tmin, tmax + 1, n_bins + 1)
-    h0 = np.histogram(t0, bins)[0].astype(np.float64)
-    h1 = np.histogram(t1, bins)[0].astype(np.float64)
-    return float((h0 @ h1) / (np.linalg.norm(h0) * np.linalg.norm(h1) + 1e-12))
-
-
-def _try_split_cluster_indexed(tF_cpu, idx_u, chs_u, tu, dshift_u, iCC, wPCA, fs, rng):
-    """Test whether one cluster is a genuine two-neuron mixture on strictly disjoint folds."""
+    For clusters with <= SCREEN_MAX covered spikes, behaviour matches full
+    materialisation. For large clusters (> SCREEN_MAX spikes), fits PCA+GMM and
+    runs the held-out ridge screen on a uniform SCREEN_MAX subsample (~1.8 MB),
+    rejecting ~85% of clean clusters with O(1) memory traffic; only passing
+    candidates are chunk-predicted across all `n` spikes to compute exact
+    full-cluster refractory counts, temporal overlap, and waveform means.
+    """
     n = int(idx_u.size)
     if n < MIN_CLUSTER:
         return None, None
-    nC, nPC = int(tF_cpu.shape[1]), int(tF_cpu.shape[2])
+    nC = int(tF_cpu.shape[1])
+    nPC = int(tF_cpu.shape[2])
     plan_res = _common_channel_plan(chs_u, iCC, nC)
     if plan_res is None:
         return None, None
@@ -170,182 +207,162 @@ def _try_split_cluster_indexed(tF_cpu, idx_u, chs_u, tu, dshift_u, iCC, wPCA, fs
         Xa_scr = Xa_3d[cov_idx].reshape(cov_idx.size, -1)
     else:
         if cov_idx.size > SCREEN_MAX:
-            scr_local = cov_idx[np.sort(rng.choice(cov_idx.size, SCREEN_MAX, replace=False))]
+            scr_pos = np.sort(rng.choice(cov_idx.size, SCREEN_MAX, replace=False))
+            scr_local = cov_idx[scr_pos]
         else:
             scr_local = cov_idx
         Xu_scr = np.asarray(tF_cpu[idx_u[scr_local]], dtype=np.float32)
         Xa_scr = _align_rows(Xu_scr, chs_u[scr_local], plan).reshape(scr_local.size, -1)
 
-    # Symmetric 2-fold strictly out-of-sample evaluation:
-    # Fit PCA + 2-GMM + low-D ridge discriminant (top RIDGE_PCS PCs) on fold a,
-    # score fold b strictly out-of-sample, and vice versa. Every spike's
-    # projection is unseen by its own model (zero post-selection bias on
-    # unimodal Gaussians), while keeping full N power and avoiding high-D
-    # (e.g. 192-D) ridge overfitting on small minorities.
-    n_scr = Xa_scr.shape[0]
-    xp_oof = np.empty(n_scr, dtype=np.float64)
-    y_oof = np.empty(n_scr, dtype=np.float64)
-    ref_diff = None
-    for fold in (0, 1):
-        fa_all = Xa_scr[fold::2]
-        fb = Xa_scr[1 - fold::2]
-        if fa_all.shape[0] > SUBSAMPLE_FIT:
-            fa = fa_all[np.sort(rng.choice(fa_all.shape[0], SUBSAMPLE_FIT, replace=False))]
-        else:
-            fa = fa_all
-        mu_f = fa.mean(0)
-        Xc_f = fa - mu_f
-        if float((Xc_f * Xc_f).sum()) <= 1e-12:
-            return None, None
-        _, evecs_f = np.linalg.eigh((Xc_f.T @ Xc_f).astype(np.float64))
-        k_pc = min(K_PCS, evecs_f.shape[1])
-        k_rg = min(RIDGE_PCS, evecs_f.shape[1])
-        V_gmm = evecs_f[:, -k_pc:][:, ::-1].T.astype(np.float32)
-        V_rg = evecs_f[:, -k_rg:][:, ::-1].T.astype(np.float32)
-        gm_f = _fit_gmm2(Xc_f @ V_gmm.T)
-        if gm_f is None:
-            return None, None
-        lab_a = _predict_gmm2(Xc_f @ V_gmm.T, gm_f)
-        if min(int((lab_a == 0).sum()), int((lab_a == 1).sum())) < 8:
-            return None, None
-        y_a = np.where(lab_a == 1, 1.0, -1.0)
-        Za = (Xc_f @ V_rg.T).astype(np.float64)
-        Zb = ((fb - mu_f) @ V_rg.T).astype(np.float64)
-        w_f = _ridge_direction(np.c_[Za, np.ones(Za.shape[0], dtype=np.float64)], y_a)
-        mean_diff = fa[lab_a == 1].mean(0) - fa[lab_a == 0].mean(0)
-        if ref_diff is None:
-            ref_diff = mean_diff
-            sgn = 1.0
-        else:
-            sgn = 1.0 if float(mean_diff @ ref_diff) >= 0.0 else -1.0
-        xp_oof[1 - fold::2] = sgn * (np.c_[Zb, np.ones(Zb.shape[0], dtype=np.float64)] @ w_f)
-        lab_b = _predict_gmm2((fb - mu_f) @ V_gmm.T, gm_f)
-        y_oof[1 - fold::2] = sgn * np.where(lab_b == 1, 1.0, -1.0)
-
-    n0_e, n1_e = int((y_oof < 0).sum()), int((y_oof > 0).sum())
-    min_eval = max(12, int(MIN_MINOR * n_scr / max(cov_idx.size, 1) * 0.7))
-    if min(n0_e, n1_e) < min_eval:
+    m_scr = Xa_scr.shape[0]
+    if m_scr > SUBSAMPLE_FIT:
+        fit_sel = rng.choice(m_scr, SUBSAMPLE_FIT, replace=False)
+    else:
+        fit_sel = np.arange(m_scr)
+    X_fit = Xa_scr[fit_sel]
+    mu = X_fit.mean(0)
+    Xc = X_fit - mu
+    if float((Xc * Xc).sum()) <= 1e-12:
         return None, None
-    dbic, n_minor_gmm, sep_gmm = _gmm_split(xp_oof, y_oof)
-    if not (dbic > 0.0 and n_minor_gmm >= min_eval and sep_gmm >= _SPLIT_MIN_SEP):
+    # Gram eigendecomposition (d x d, d <= 150) is ~100x faster than full SVD.
+    gram = (Xc.T @ Xc).astype(np.float64)
+    _, evecs = np.linalg.eigh(gram)
+    k_pc = min(K_PCS, evecs.shape[1])
+    V = evecs[:, -k_pc:][:, ::-1].T.astype(np.float32)
+    Z_fit = Xc @ V.T
+    params = _fit_gmm2(Z_fit)
+    if params is None:
         return None, None
 
-    p0, p1 = xp_oof[y_oof < 0], xp_oof[y_oof > 0]
+    lab_scr = _predict_gmm2((Xa_scr - mu) @ V.T, params)
+    n0_s = int((lab_scr == 0).sum())
+    n1_s = int((lab_scr == 1).sum())
+    if full_in_mem:
+        if min(n0_s, n1_s) < MIN_MINOR:
+            return None, None
+    else:
+        min_scr = max(5, int(MIN_MINOR * m_scr / cov_idx.size * 0.5))
+        if min(n0_s, n1_s) < min_scr:
+            return None, None
+
+    # Held-out 2-fold ridge projection on screened covered spikes
+    i0 = np.flatnonzero(lab_scr == 0)
+    i1 = np.flatnonzero(lab_scr == 1)
+    if i0.size > SUBSAMPLE_EVAL:
+        i0 = rng.choice(i0, SUBSAMPLE_EVAL, replace=False)
+    if i1.size > SUBSAMPLE_EVAL:
+        i1 = rng.choice(i1, SUBSAMPLE_EVAL, replace=False)
+    sel = np.concatenate([i0, i1])
+    y = np.r_[-np.ones(i0.size, dtype=np.float64), np.ones(i1.size, dtype=np.float64)]
+    Xs = np.empty((sel.size, Xa_scr.shape[1] + 1), dtype=np.float64)
+    Xs[:, :-1] = Xa_scr[sel]
+    Xs[:, -1] = 1.0
+    xp = heldout_projection(Xs, y)
+    if not _size_aware_split(xp, y):
+        return None, None
+    p0, p1 = xp[y < 0], xp[y > 0]
     dp = float(abs(p1.mean() - p0.mean()) / np.sqrt(0.5 * (p0.var() + p1.var()) + 1e-12))
     if dp < min(RULE1_DP, RULE2_DP):
         return None, None
 
-    # Refit PCA + 2-GMM on the full screening sample for maximum assignment precision
-    if n_scr > SUBSAMPLE_FIT:
-        X_final = Xa_scr[np.sort(rng.choice(n_scr, SUBSAMPLE_FIT, replace=False))]
-    else:
-        X_final = Xa_scr
-    mu = X_final.mean(0)
-    Xc = X_final - mu
-    if float((Xc * Xc).sum()) <= 1e-12:
-        return None, None
-    _, evecs = np.linalg.eigh((Xc.T @ Xc).astype(np.float64))
-    k_pc = min(K_PCS, evecs.shape[1])
-    V = evecs[:, -k_pc:][:, ::-1].T.astype(np.float32)
-    gm = _fit_gmm2(Xc @ V.T)
-    if gm is None:
-        return None, None
-
-    # Predict labels across all `n` spikes and compute exact full-cluster waveform means
+    # Assign labels to ALL `n` spikes and compute exact full-cluster waveform means
     if full_in_mem:
-        lab_cov = _predict_gmm2((Xa_scr - mu) @ V.T, gm)
-        if min(int((lab_cov == 0).sum()), int((lab_cov == 1).sum())) < MIN_MINOR:
-            return None, None
-        m0_3d = Xa_3d[cov_idx[lab_cov == 0]].mean(0)
-        m1_3d = Xa_3d[cov_idx[lab_cov == 1]].mean(0)
         if cov_idx.size == n:
-            lab = lab_cov
+            lab = lab_scr
         else:
             lab = np.empty(n, dtype=np.int64)
-            lab[cov_idx] = lab_cov
+            lab[cov_idx] = lab_scr
+            m0_flat = Xa_scr[lab_scr == 0].mean(0)
+            m1_flat = Xa_scr[lab_scr == 1].mean(0)
             uncov = np.flatnonzero(~covered)
-            lab[uncov] = _assign_uncovered(Xa_3d[uncov], chs_u[uncov], plan, m0_3d, m1_3d)
+            X_un = Xa_3d[uncov].reshape(uncov.size, -1)
+            d0 = ((X_un - m0_flat) ** 2).sum(1)
+            d1 = ((X_un - m1_flat) ** 2).sum(1)
+            lab[uncov] = (d1 < d0).astype(np.int64)
+        m0_3d = Xa_3d[cov_idx[lab_scr == 0]].mean(0)
+        m1_3d = Xa_3d[cov_idx[lab_scr == 1]].mean(0)
     else:
+        m0_flat = Xa_scr[lab_scr == 0].mean(0)
+        m1_flat = Xa_scr[lab_scr == 1].mean(0)
         lab = np.empty(n, dtype=np.int64)
         sum0 = np.zeros((k_ch, nPC), dtype=np.float64)
         sum1 = np.zeros((k_ch, nPC), dtype=np.float64)
-        cnt0 = cnt1 = 0
-        uncov_chunks = []
+        cnt0 = 0
+        cnt1 = 0
         for a in range(0, n, PREDICT_CHUNK):
             b = min(a + PREDICT_CHUNK, n)
             Xu_c = np.asarray(tF_cpu[idx_u[a:b]], dtype=np.float32)
             Xa_c = _align_rows(Xu_c, chs_u[a:b], plan)
+            Xf_c = Xa_c.reshape(b - a, -1)
             cov_c = covered[a:b]
-            if cov_c.any():
-                Xa_cov = Xa_c[cov_c]
-                l_cov = _predict_gmm2((Xa_cov.reshape(len(Xa_cov), -1) - mu) @ V.T, gm)
-                m0c = (l_cov == 0)
+            if cov_c.all():
+                lc = _predict_gmm2((Xf_c - mu) @ V.T, params)
+                lab[a:b] = lc
+                m0c = (lc == 0)
+                m1c = ~m0c
                 if m0c.any():
-                    sum0 += Xa_cov[m0c].sum(0, dtype=np.float64)
+                    sum0 += Xa_c[m0c].sum(0, dtype=np.float64)
                     cnt0 += int(m0c.sum())
-                if (~m0c).any():
-                    sum1 += Xa_cov[~m0c].sum(0, dtype=np.float64)
-                    cnt1 += int((~m0c).sum())
-                if cov_c.all():
-                    lab[a:b] = l_cov
-                else:
-                    lc = np.zeros(b - a, dtype=np.int64)
-                    lc[cov_c] = l_cov
-                    lab[a:b] = lc
-                    unc = np.flatnonzero(~cov_c)
-                    uncov_chunks.append((a + unc, Xa_c[unc], chs_u[a:b][unc]))
+                if m1c.any():
+                    sum1 += Xa_c[m1c].sum(0, dtype=np.float64)
+                    cnt1 += int(m1c.sum())
             else:
-                unc = np.arange(b - a)
-                uncov_chunks.append((a + unc, Xa_c, chs_u[a:b]))
+                lc = np.empty(b - a, dtype=np.int64)
+                if cov_c.any():
+                    l_cov = _predict_gmm2((Xf_c[cov_c] - mu) @ V.T, params)
+                    lc[cov_c] = l_cov
+                    Xa_cov_c = Xa_c[cov_c]
+                    m0c = (l_cov == 0)
+                    m1c = ~m0c
+                    if m0c.any():
+                        sum0 += Xa_cov_c[m0c].sum(0, dtype=np.float64)
+                        cnt0 += int(m0c.sum())
+                    if m1c.any():
+                        sum1 += Xa_cov_c[m1c].sum(0, dtype=np.float64)
+                        cnt1 += int(m1c.sum())
+                unc_c = ~cov_c
+                if unc_c.any():
+                    X_un = Xf_c[unc_c]
+                    d0 = ((X_un - m0_flat) ** 2).sum(1)
+                    d1 = ((X_un - m1_flat) ** 2).sum(1)
+                    lc[unc_c] = (d1 < d0).astype(np.int64)
+                lab[a:b] = lc
         if min(cnt0, cnt1) < MIN_MINOR:
             return None, None
         m0_3d = (sum0 / cnt0).astype(np.float32)
         m1_3d = (sum1 / cnt1).astype(np.float32)
-        for idx_un, Xa_un, ch_un in uncov_chunks:
-            lab[idx_un] = _assign_uncovered(Xa_un, ch_un, plan, m0_3d, m1_3d)
 
     t0 = np.sort(tu[lab == 0])
     t1 = np.sort(tu[lab == 1])
     if min(t0.size, t1.size) < MIN_MINOR:
         return None, None
-
-    # Temporal overlap guards (both coarse 10-bin and 20s fine-bin for periodic drift)
+    # Guard 2: temporal overlap (reject slow drift changeovers)
     tmin, tmax = int(tu.min()), int(tu.max())
     if tmax > tmin:
-        t_cos = _time_hist_cos(t0, t1, tmin, tmax, 10)
+        bins = np.linspace(tmin, tmax + 1, 11)
+        h0 = np.histogram(t0, bins)[0].astype(np.float64)
+        h1 = np.histogram(t1, bins)[0].astype(np.float64)
+        t_cos = float((h0 @ h1) / (np.linalg.norm(h0) * np.linalg.norm(h1) + 1e-12))
         if t_cos < MIN_TIME_COS:
             return None, None
-        dur_s = (tmax - tmin) / max(fs, 1.0)
-        if dur_s >= 200.0:
-            n_fine = min(80, max(12, int(dur_s / 20.0)))
-            if _time_hist_cos(t0, t1, tmin, tmax, n_fine) < 0.25:
-                return None, None
     else:
         t_cos = 1.0
 
-    # Cross-refractory dip veto
+    # Guard 4: refractory-dip veto (strong evidence of one refractory neuron)
     obs, exp = same_neuron.refractory_counts(t0, t1, fs)
     if (exp >= DIP_VETO_MIN_EXP
             and obs <= same_neuron.DIP_RATIO * exp
             and float(poisson.cdf(obs, exp)) <= DIP_VETO_P):
         return None, None
 
-    # Positive split rules:
-    # Rule 1: distinct lag-aligned waveform (and not a probe-drift epoch split)
-    # Rule 2: statistically significant cross-refractory violation above the 0.25x null
+    # Positive rule 1 (distinct lag-aligned waveform) or rule 2 (refractory-proven mixture)
     lwcos = _lag_aligned_wcos(m0_3d, m1_3d, wPCA, max_lag=MAX_LAG)
-    r2 = (dp >= RULE2_DP and exp >= DIP_VETO_MIN_EXP
-          and obs > RULE2_MIN_RATIO * exp
-          and float(poisson.sf(obs - 1, same_neuron.DIP_RATIO * exp)) <= RULE2_REFRAC_ALPHA)
     r1 = (dp >= RULE1_DP and lwcos < RULE1_MAX_COS)
-    if r1 and not r2 and dshift_u is not None and float(dshift_u.std()) >= 2.0:
-        ds0, ds1 = dshift_u[lab == 0], dshift_u[lab == 1]
-        dp_drift = abs(float(ds1.mean() - ds0.mean())) / np.sqrt(0.5 * (float(ds0.var()) + float(ds1.var())) + 1e-12)
-        if dp_drift >= DRIFT_DP_MAX:
-            r1 = False
+    r2 = (dp >= RULE2_DP and exp >= same_neuron.MIN_EXP and obs > RULE2_MIN_RATIO * exp)
     if not (r1 or r2):
         return None, None
 
+    # Keep larger half as label 0 (original unit id) and smaller as label 1 (new unit)
     if (lab == 1).sum() > (lab == 0).sum():
         lab = 1 - lab
     return lab, dict(
@@ -372,24 +389,11 @@ def _mean_wall_row_indexed(tF_cpu, idx_h, chs_h, iCC, n_chan, n_pcs, chunk=PREDI
     return (W / float(n)).astype(np.float32)
 
 
-def _spike_drift_trace(ops, st0):
-    """1-D batch drift trace (um) per spike if probe drift (`dshift`) is present, else None."""
-    dshift = ops.get('dshift')
-    if dshift is None:
-        return None
-    ds = dshift.detach().cpu().numpy() if hasattr(dshift, 'detach') else np.asarray(dshift, dtype=np.float64)
-    if ds.size == 0:
-        return None
-    ds_1d = ds.mean(axis=1) if ds.ndim > 1 else ds.ravel()
-    if float(np.std(ds_1d)) < 2.0:
-        return None
-    bs = int(ops.get('batch_size') or ops.get('settings', {}).get('batch_size', 60000))
-    ib = np.clip(st0 // max(bs, 1), 0, ds_1d.size - 1)
-    return ds_1d[ib]
-
-
 def run(ops, st, clu, tF, Wall):
-    """Re-split demonstrably impure clusters before same_neuron.find_merges."""
+    """Re-split demonstrably impure clusters before same_neuron.find_merges.
+
+    Returns (clu_new, Wall_new, stats). Does not mutate caller's arrays in place.
+    """
     if disabled():
         logger.info('impure-cluster resplit skipped (KILOSORT_NO_RESPLIT)')
         return clu, Wall, {'done': False, 'skipped': True}
@@ -415,23 +419,20 @@ def run(ops, st, clu, tF, Wall):
     if int(tF.shape[1]) != int(iCC.shape[0]) or int(tF.shape[2]) != int(wPCA.shape[0]):
         return clu, Wall, {'done': False, 'reason': 'feature_dim_mismatch'}
 
-    dshift_all = _spike_drift_trace(ops, st0)
     clu_np = np.asarray(clu, dtype=np.int64)
+    # Single O(N) grouping of spikes by cluster id
     order = np.argsort(clu_np, kind='stable')
     clu_s = clu_np[order]
     uniq_u, starts = np.unique(clu_s, return_index=True)
     ends = np.r_[starts[1:], clu_s.size]
+
     tF_cpu = tF.detach().cpu().numpy() if hasattr(tF, 'detach') else np.asarray(tF)
 
     def _process_unit(args):
         u, s, e = args
         idx_u = order[s:e]
-        # Ensure ascending timestamp order inside each unit so 0::2 / 1::2 interleaves time
-        if idx_u.size > 1 and np.any(np.diff(st0[idx_u]) < 0):
-            idx_u = idx_u[np.argsort(st0[idx_u], kind='stable')]
         chs_root = iU[tps_all[idx_u]]
         tu_root = st0[idx_u]
-        ds_root = dshift_all[idx_u] if dshift_all is not None else None
         rng_u = np.random.default_rng(42 + u)
         local_clu = np.zeros(idx_u.size, dtype=np.int64)
         queue = [(0, np.arange(idx_u.size, dtype=np.int64), 0)]
@@ -441,9 +442,8 @@ def run(ops, st, clu, tF, Wall):
             cur_lid, loc, depth = queue.pop(0)
             if depth >= MAX_DEPTH or loc.size < MIN_CLUSTER:
                 continue
-            ds_loc = ds_root[loc] if ds_root is not None else None
             lab, info = _try_split_cluster_indexed(
-                tF_cpu, idx_u[loc], chs_root[loc], tu_root[loc], ds_loc, iCC, wPCA, fs, rng_u)
+                tF_cpu, idx_u[loc], chs_root[loc], tu_root[loc], iCC, wPCA, fs, rng_u)
             if lab is None:
                 continue
             loc0 = loc[lab == 0]
@@ -458,10 +458,11 @@ def run(ops, st, clu, tF, Wall):
             queue.append((new_lid, loc1, depth + 1))
         if not local_splits:
             return None
-        w_rows = {
-            lid: _mean_wall_row_indexed(tF_cpu, idx_u[local_clu == lid], chs_root[local_clu == lid], iCC, n_chan, n_pcs)
-            for lid in range(next_local)
-        }
+        w_rows = {}
+        for lid in range(next_local):
+            sm = (local_clu == lid)
+            w_rows[lid] = _mean_wall_row_indexed(
+                tF_cpu, idx_u[sm], chs_root[sm], iCC, n_chan, n_pcs)
         return u, idx_u, local_clu, local_splits, w_rows
 
     work = [(int(u), int(s), int(e)) for u, s, e in zip(uniq_u, starts, ends)
