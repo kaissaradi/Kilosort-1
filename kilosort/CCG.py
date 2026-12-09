@@ -4,9 +4,8 @@ from numba import njit
 import numpy as np
 import torch
 from torch.nn.functional import conv1d
-import math 
+import math
 from scipy.special import pdtr
-from tqdm import trange 
 
 # cache=True: measured ~1.0 s of LLVM compilation inside swarmsplitter.split
 # on every process (llvmlite ffi 0.751 s + deduplicate 0.195 s in a cProfile of
@@ -49,7 +48,6 @@ def compute_CCG(st1, st2, tbin = 1/1000, nbins = 500,
         j += 1
     return K, T
 
-#@njit()
 def CCG_metrics(st1, st2, K, T, nbins=None, tbin=None, cross=False):
     irange1 = np.hstack((np.arange(1,nbins//2), np.arange(3*nbins//2, 2*nbins)))
     irange2 = np.arange(nbins-50, nbins-10)
@@ -104,7 +102,6 @@ def CCG_metrics(st1, st2, K, T, nbins=None, tbin=None, cross=False):
     R12 = np.min(Ri) / (1e-10 + np.maximum(R00, R01))
     Q12 = np.min(Qi)
 
-    #print('%4.2f, %4.2f, %4.2f'%(R00, Q12, R12))
     return R12, Q12, Q00
 
 def use_pair_count(two_trains, pair_count):

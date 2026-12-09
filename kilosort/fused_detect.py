@@ -135,13 +135,6 @@ if _HAVE_TRITON:
         tl.store(Am_ptr + k * sA0 + offs_m * sA1, acc, mask=mask_m)
 
 
-def _next_pow2(n):
-    p = 1
-    while p < n:
-        p *= 2
-    return p
-
-
 def _run(B, weigh, iC, iC2_flat, nC2, Nfilt, As, imaxs, Amaxs, cfg, need_amax=True):
     kind, block_m, num_warps = cfg
     NT = B.shape[-1]
@@ -156,11 +149,11 @@ def _run(B, weigh, iC, iC2_flat, nC2, Nfilt, As, imaxs, Amaxs, cfg, need_amax=Tr
             As.stride(0), As.stride(1))
     if kind == 'rows2':
         _tm_rows_v2_kernel[grid](
-            *args, NS=ns, NS_P=_next_pow2(ns), NK=nk, NC=nC, BLOCK_M=block_m,
+            *args, NS=ns, NS_P=triton.next_power_of_2(ns), NK=nk, NC=nC, BLOCK_M=block_m,
             num_warps=num_warps, num_stages=1)
     else:
         _tm_fused_kernel[grid](
-            *args, NK=nk, NC=nC, NIL=nil, NIL_P=_next_pow2(nil),
+            *args, NK=nk, NC=nC, NIL=nil, NIL_P=triton.next_power_of_2(nil),
             BLOCK_M=block_m, num_warps=num_warps, num_stages=1)
     if need_amax:
         amax_bm = 128 if kind == 'rows2' else block_m

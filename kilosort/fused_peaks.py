@@ -117,7 +117,6 @@ def _nbr_eligible(As, Amaxs, iC2_flat, nC2):
         return False
     if As.stride(1) != 1 or Amaxs.stride(1) != 1 or As.stride(0) != Amaxs.stride(0):
         return False
-    win = 2 * int(As.shape[1])  # unused; check w_p in caller
     if int(nC2) < 1 or iC2_flat.device != As.device or iC2_flat.dim() != 1:
         return False
     if not iC2_flat.is_contiguous() or iC2_flat.dtype not in (torch.int32, torch.int64):

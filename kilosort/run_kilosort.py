@@ -19,7 +19,7 @@ from kilosort.parameters import DEFAULT_SETTINGS
 from kilosort.utils import (
     log_performance, log_cuda_details, probe_as_string, ops_as_string,
     get_performance, log_sorting_summary, log_thread_count,
-    cuda_memory_stats, is_cuda_device
+    cuda_memory_stats,
     )
 import kilosort.plots as kplots
 

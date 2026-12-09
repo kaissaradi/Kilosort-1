@@ -203,11 +203,6 @@ def test_a_cached_choice_does_not_send_a_cpu_tensor_to_the_kernel():
     assert filled is False, 'a CPU input must fall back to the stock loop'
 
 
-def test_next_pow2():
-    assert [fused_detect._next_pow2(n) for n in (1, 2, 3, 50, 64, 65)] == \
-        [1, 2, 4, 64, 64, 128]
-
-
 def test_rows_configs_match_the_tile_kernel():
     """The 'rows' kernel does the same FMAs in the same order as the 'tile'
     kernel; where a tile config is bit-identical to stock, every rows config

@@ -363,24 +363,13 @@ def cluster(Xd, iclust=None, kn=None, M=None, nskip=1, n_neigh=10, max_sub=25000
 
 def kmeans_plusplus(Xg, niter=200, seed=1, device=torch.device('cuda'),
                     verbose=False, return_unassigned=False):
-    """k-means++ seeding. 44.5% of clustering_qr.run's time lives below here.
+    """k-means++ seeding (dispatches to CUDA-graphed `fast_kpp` when eligible).
 
     return_unassigned=True returns (iclust, unassigned) instead of iclust:
     `unassigned` is a bool tensor on `device`, True for rows that no seed ever
     explained better than the previous ones. Those rows keep the initial label
     0, which is also the label of seed 0's own rows, so the two cannot be told
     apart from iclust alone. Labels and RNG use are the same either way.
-
-    That share used to read "78-87%" and was stale: re-measured 2026-09-06 by
-    wrapping whole functions over a real sort, run() splits as kmeans_plusplus
-    44.5%, swarmsplitter.split 32.1%, neigh_mat 6.4%, the alternating-
-    assignment loop ~8.3%. The number moved because fast_kpp and the CUDA-graph
-    capture (§4, §5) took most of it out. Do not re-plan against the old figure.
-
-    The body is unchanged and lives in _kmeans_plusplus_stock. fast_kpp runs
-    the same loop without its two per-iteration host reads and returns None
-    whenever it cannot show it took the branches stock would have, in which
-    case the stock body runs and this is a no-op. See kilosort/fast_kpp.py.
     """
     def stock():
         return _kmeans_plusplus_stock(Xg, niter, seed, device, verbose)
@@ -511,13 +500,6 @@ def _kmeans_plusplus_stock(Xg, niter=200, seed=1, device=torch.device('cuda'),
 
     if verbose:
         log_performance(logger, header='clustering_qr.kpp, after loop')
-
-    # NOTE: For very large datasets, we may end up needing to subsample Xg.
-    # If the clustering above is done on a subset of Xg,
-    # then we need to assign all Xgs here to get an iclust 
-    # for ii in range((len(Xg)-1)//nblock +1):
-    #     vexp = 2 * Xg[ii*nblock:(ii+1)*nblock] @ mu.T - (mu**2).sum(1)
-    #     iclust[ii*nblock:(ii+1)*nblock] = torch.argmax(vexp, dim=-1)
 
     if return_unassigned:
         # vexp0 is written only where vexp > vexp0 >= 0, so a row still at 0

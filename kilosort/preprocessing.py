@@ -54,16 +54,6 @@ def get_drift_matrix(ops, dshift, device=torch.device('cuda')):
     return Kyx @ ops['iKxx']
 
 
-def get_fwav(NT=30122, fs=30000, device=torch.device('cuda')):
-    """Precomputes a filter to use for high-pass filtering."""
-    b, a = butter(3, 300, fs=fs, btype='high')
-    x = np.zeros(NT)
-    x[NT // 2] = 1
-    wav = filtfilt(b, a, x).copy()
-    wav = torch.from_numpy(wav).to(device).float()
-    return fft(wav)
-
-
 def get_whitening_matrix(f, xc, yc, nskip=25, nrange=32):
     """Get the whitening matrix using every nskip batches."""
     n_chan = len(f.chan_map)
