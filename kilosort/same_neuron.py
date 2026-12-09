@@ -1,4 +1,4 @@
-"""Same-neuron merge: the last change to the spikes before save_sorting.
+"""Same-neuron merge and duplicate removal on whitened electrical images and spike trains.
 
 Why
 ---
@@ -11,47 +11,13 @@ one neuron survive every merge of the sort:
 ("Burst" pairs whose EIs match only through the partner's spike 3 ms away are
 not candidates: at one unit's spike times the partner's soma electrode shows no
 deflection, measured on data019 pairs 179/525, 801/815, 38/131.)
-The final merge needs template similarity; the pipeline's merge_duplicates needs
-shared spikes and, because it de-duplicates the union before it counts
-refractory violations, cannot see a second neuron inside a unit.
 
-Rule (pair a = the unit with more spikes, b = the other)
---------------------------------------------------------
-Candidates: the EIs from the filtered data (ei_peel.unit_eis) have their main
-channels within PITCHES electrode pitches and a lag-aligned cosine >= EI_COS.
-The EI lag gives the time offset between the two units' spike times for one
-event; b's times are corrected by it before the trains are compared.
-  copy          the EI offset is outside +-SHADOW_MS: the two units' times mark
-                different points of the same events, an axonal copy. Not merged
-                (axonal_copies labels it). A fixed lag in the trains alone is not
-                used: a burst follower repeats its first spike at a fixed lag too,
-                but its own EI sits at its own spike time.
-  refractory    cross pairs (a, b) at SHADOW_MS <= |dt| <= REF_MS of the raw
-                trains, against the count the 10-30 ms flank of the same CCG
-                predicts for two independent trains. The inner +-SHADOW_MS is
-                the sorter's own detection shadow (two overlapping spikes at
-                one site cannot both be found): no evidence either way.
-  double detection  >= DD_FRAC of b's spikes have a spike of a within
-                +-SHADOW_MS: merged when b's OTHER spikes have no excess
-                refractory pairs with a (counted from REST_MS: the duplicates'
-                jitter reaches past SHADOW_MS). Otherwise b is a mixture: its
-                duplicates are removed and its other spikes stay in b
-                ('dd_drop'), so a second neuron is never imported.
-  dip           expected >= MIN_EXP, observed <= DIP_RATIO x expected and
-                Poisson P(X <= observed) <= DIP_P: merged.
-  low power     expected < MIN_EXP: merged only when the waveforms are not
-                separable (swarmsplitter.separable, the held-out ridge test of
-                the tree split) and the pair has no excess refractory pairs.
-A pair whose refractory window holds MORE pairs than expected (synchrony) fails
-every rule. Pairs are taken in descending EI similarity; a pair whose units
-are already in merged groups is tested on the groups' trains.
-Merged unit: the template of its largest member; the other members' spikes
-move by the EI offset (tF rolled as in the final merge), and spikes of the
-merged unit within SHADOW_MS of each other are one spike detected twice
-(postprocessing.remove_duplicates keeps the first). Unit ids are then
-renumbered without gaps.
-
-KILOSORT_NO_SAME_NEURON_MERGE=1 skips the step (a check switch, not a setting).
+Check-only env switches (not user settings):
+  KILOSORT_NO_SAME_NEURON_MERGE=1    skip the entire step
+  KILOSORT_NO_LOCAL_EI_COS=1         revert top-16 EI channel focus & Wall-local anchor
+  KILOSORT_NO_DD_REST_CHECK=1        skip waveform separability veto on dd unmatched remainder
+  KILOSORT_NO_SAMESITE_OFFSET_MERGE=1 skip same-site trough-vs-rebound offset recovery
+  KILOSORT_NO_FOLD_SUBSPACE_SEP=1    revert fold-split held-out separability test
 """
 import logging
 import os
@@ -64,17 +30,25 @@ from scipy.stats import poisson
 
 from kilosort import ei_peel
 from kilosort.postprocessing import remove_duplicates
-from kilosort.swarmsplitter import separable
+from kilosort.swarmsplitter import (
+    _HELDOUT_MIN_CLASS,
+    _SPLIT_MIN_MINOR,
+    _ridge_direction,
+    _size_aware_split,
+    heldout_projection,
+)
 
 logger = logging.getLogger(__name__)
 
 # candidates
 PITCHES = 2.0           # EI main channels at most this many electrode pitches apart
-EI_COS = 0.85           # lag-aligned cosine of the whitened EIs. data019 labelled pairs:
-                        # 'two cells' max 0.845, 'same cell' that pass the trains min 0.858
+EI_COS = 0.85           # lag-aligned cosine of whitened EIs; data019 labelled pairs:
+                        # 'two cells' max 0.845, 'same cell' passing trains min 0.858
 EI_LAG_MS = 0.25        # largest EI lag searched
+EI_TOP_CHANS = 16       # focus EI cosine on union of top-K channels per unit
 # spike trains (ms)
 SHADOW_MS = 0.5         # detection shadow; also the double-detection window
+CORE_REF_MS = 1.0       # inner refractory window for near-identical split bridge
 REF_MS = 1.5            # refractory window SHADOW_MS..REF_MS
 FLANK_MS = (10.0, 30.0)
 # decisions
@@ -88,17 +62,19 @@ BORDER_DIP_RATIO = 0.35
 BORDER_DIP_P = 0.02
 BORDER_EI_COS = 0.90
 BORDER_NORM_RATIO = 0.70
+# Near-identical split bridge (strict inner-refractory check when waveforms match closely)
+NEAR_ID_EI_COS = 0.94
+NEAR_ID_NORM_RATIO = 0.80
+NEAR_ID_MAX_RATIO = 0.70
 DD_FRAC = 0.5
 REST_MS = 0.75          # double detection: b's other spikes are tested from here to REF_MS
 NO_EXCESS = 0.5         # "no excess": observed <= NO_EXCESS x expected
 # separability test
 SEP_SPIKES = 300        # spikes per unit
 SEP_CHANS = 6           # top EI channels of each unit
-SEP_PCS = 6
+SEP_PCS = 5             # reduced 6 -> 5 for fold-split held-out separability stability
 # EI sampling: every unit gets up to ei_peel.MAX_SPIKES_PER_UNIT spikes from a
-# subset of the batches (all 3,700 batches of data019 took 107 s, file not in the
-# page cache): EI_BASE_BATCHES spread over the recording, plus the batches that
-# give each unit at least EI_MIN_SPIKES (data019: 843 batches, 14 s).
+# subset of batches (all 3,700 batches of data019 took 107 s, file not in cache).
 EI_BASE_BATCHES = 400
 EI_MIN_SPIKES = 30
 
@@ -137,16 +113,11 @@ def near(ta, tb, w):
 @njit(cache=True, nogil=True)
 def _refractory_counts_nb(ta, tb, sh, rh, fl, fh):
     """Exact two-pointer cross-pair counts in [sh, rh] and (fl, fh] (ta, tb sorted int64)."""
-    na = ta.size
-    nb = tb.size
-    lo = 0
-    hi = 0
-    obs = 0
-    flank = 0
+    na, nb = ta.size, tb.size
+    lo = hi = obs = flank = 0
     for i in range(na):
         a = ta[i]
-        a_lo = a - fh
-        a_hi = a + fh
+        a_lo, a_hi = a - fh, a + fh
         while lo < nb and tb[lo] < a_lo:
             lo += 1
         while hi < nb and tb[hi] <= a_hi:
@@ -162,67 +133,89 @@ def _refractory_counts_nb(ta, tb, sh, rh, fl, fh):
     return obs, flank
 
 
-def refractory_counts(ta, tb, fs, lo_ms=SHADOW_MS):
-    """(observed, expected) cross pairs at lo_ms <= |dt| <= REF_MS.
-
-    Expected from the pairs at FLANK_MS of the same cross-correlogram, i.e. the
-    count two trains with this rate co-modulation and no refractoriness give.
-    Raw trains: nothing is de-duplicated before counting.
-    """
-    sh, rh = _samples(lo_ms, fs), _samples(REF_MS, fs)
+def refractory_counts(ta, tb, fs, lo_ms=SHADOW_MS, hi_ms=REF_MS):
+    """(observed, expected) cross pairs at lo_ms <= |dt| <= hi_ms vs FLANK_MS."""
+    sh, rh = _samples(lo_ms, fs), _samples(hi_ms, fs)
     fl, fh = _samples(FLANK_MS[0], fs), _samples(FLANK_MS[1], fs)
+    if rh < sh:
+        return 0, 0.0
     ta64 = np.ascontiguousarray(ta, dtype=np.int64)
     tb64 = np.ascontiguousarray(tb, dtype=np.int64)
     obs, flank = _refractory_counts_nb(ta64, tb64, sh, rh, fl, fh)
-    return int(obs), flank * (rh - sh + 1) / (fh - fl)
+    return int(obs), flank * (rh - sh + 1) / max(fh - fl, 1)
 
 
 def no_excess(obs, exp):
-    """Not more refractory pairs than one neuron could leave: <= NO_EXCESS x expected
-    (one pair allowed when fewer than 1 / NO_EXCESS are expected)."""
+    """Observed refractory pairs within single-neuron tolerance (<= NO_EXCESS * expected)."""
     return obs <= max(1.0, NO_EXCESS * exp)
 
 
-def decide(ta, tb, fs, offset=0, sep=None, ei_cos=None, ei_norm_ratio=None):
-    """Is the pair one neuron? ta: the bigger train, tb: the smaller (sorted int64,
-    raw times). offset: b's spike times minus a's for one event (from the EIs).
-    sep: callable returning True/False/None (separable) for the low-power /
-    borderline-dip waveform test.
+def decide(ta, tb, fs, offset=0, sep=None, sep_rest=None, ei_cos=None,
+           ei_norm_ratio=None, dist_um=None):
+    """Test whether unit pair `(ta, tb)` (|ta| >= |tb|) comes from one neuron.
 
-    Returns (merge, rule, stats). rule 'dd_drop': b's spikes within +-SHADOW_MS of a's
-    are a's spikes detected twice, but b's other spikes are not refractory with a:
-    the caller removes the duplicates and keeps the rest as b.
+    `sep`: callable -> True/False/None testing out-of-sample waveform separability of `(A, B)`.
+    `sep_rest`: optional callable -> True/False/None testing `(A, B_rest)` when `B` shares
+                >= `DD_FRAC` coincident spikes with `A` (or same-site trigger split).
     """
     sh = _samples(SHADOW_MS, fs)
     st = dict(n_a=int(ta.size), n_b=int(tb.size), offset=int(offset))
     if abs(offset) >= sh:
-        # the EIs match only when one unit's times are moved by >= SHADOW_MS: the two
-        # units mark different points of the same events (an axonal copy)
+        # Distant electrodes or pure delayed copies (share >= DD_FRAC) are axonal / shadow copies.
+        # On the exact same soma electrode (dist_um == 0) with high EI cosine and mostly disjoint
+        # spikes (share < DD_FRAC), |offset| >= sh can arise from trough-vs-rebound alignment.
+        if (os.environ.get('KILOSORT_NO_SAMESITE_OFFSET_MERGE')
+                or dist_um is None or dist_um > 1e-3
+                or ei_cos is None or ei_cos < BORDER_EI_COS):
+            return False, 'copy_offset', st
+        tbc = tb - int(offset)
+        shared = near(ta, tbc, sh)
+        share = float(shared.mean()) if tb.size else 0.0
+        if share >= DD_FRAC:
+            return False, 'copy_offset', st
+        rest = tbc[~shared]
+        o2, e2 = refractory_counts(ta, rest, fs, lo_ms=REST_MS)
+        st.update(share=round(share, 4), rest=int(rest.size), rest_obs=o2, rest_exp=round(e2, 2))
+        if e2 >= MIN_EXP and o2 <= DIP_RATIO * e2 and poisson.cdf(o2, e2) <= DIP_P:
+            if sep_rest is not None and rest.size >= _SPLIT_MIN_MINOR:
+                sr = sep_rest()
+                st['rest_separable'] = sr
+                if sr is None:
+                    return False, 'dd_rest_undecided', st
+                if sr:
+                    return False, 'copy_offset', st
+            return True, 'dip', st
         return False, 'copy_offset', st
+
     tbc = tb - int(offset)
     obs, exp = refractory_counts(ta, tbc, fs)
     shared = near(ta, tbc, sh)
     share = float(shared.mean()) if tb.size else 0.0
     st.update(ref_obs=obs, ref_exp=round(exp, 2), share=round(share, 4))
+
     if share >= DD_FRAC:
         rest = tbc[~shared]
-        # from REST_MS: the duplicates' own jitter reaches past +-SHADOW_MS
         o2, e2 = refractory_counts(ta, rest, fs, lo_ms=REST_MS)
         st.update(rest=int(rest.size), rest_obs=o2, rest_exp=round(e2, 2))
         if e2 >= MIN_EXP:
             ok = o2 <= DIP_RATIO * e2 and poisson.cdf(o2, e2) <= DIP_P
         else:
             ok = no_excess(o2, e2)
+        if (ok and rest.size >= _SPLIT_MIN_MINOR and sep_rest is not None
+                and not os.environ.get('KILOSORT_NO_DD_REST_CHECK')):
+            sr = sep_rest()
+            st['rest_separable'] = sr
+            if sr is None:
+                return False, 'dd_rest_undecided', st
+            if sr:
+                return False, 'dd_drop', st
         return bool(ok), 'double_detection' if ok else 'dd_drop', st
+
     if exp >= MIN_EXP:
         p = float(poisson.cdf(obs, exp))
         st['p'] = p
         ok = obs <= DIP_RATIO * exp and p <= DIP_P
         if ok:
-            # A large neuron on the same electrode can shadow a half-amplitude
-            # neighbor out to ~1.5 ms, creating a false refractory dip. When
-            # the two EIs disagree sharply in amplitude, verify on lag-aligned
-            # waveforms before merging.
             if (not os.environ.get('KILOSORT_NO_DIP_AMP_CHECK')
                     and ei_norm_ratio is not None
                     and ei_norm_ratio < BORDER_NORM_RATIO):
@@ -232,17 +225,28 @@ def decide(ta, tb, fs, offset=0, sep=None, ei_cos=None, ei_norm_ratio=None):
                     return False, 'dip_amp_undecided', st
                 return (not s), ('dip' if not s else 'dip_amp_separable'), st
             return True, 'dip', st
-        if (not os.environ.get('KILOSORT_NO_BORDERLINE_DIP')
-                and obs <= BORDER_DIP_RATIO * exp
-                and p <= BORDER_DIP_P
-                and (ei_cos is None or ei_cos >= BORDER_EI_COS)
-                and (ei_norm_ratio is None or ei_norm_ratio >= BORDER_NORM_RATIO)):
+        border_ok = (not os.environ.get('KILOSORT_NO_BORDERLINE_DIP')
+                     and obs <= BORDER_DIP_RATIO * exp
+                     and p <= BORDER_DIP_P
+                     and (ei_cos is None or ei_cos >= BORDER_EI_COS)
+                     and (ei_norm_ratio is None or ei_norm_ratio >= BORDER_NORM_RATIO))
+        # Fast-spiking / slightly contaminated split bridge: near-identical EI + amplitude,
+        # sub-chance [0.5, 1.5] ms, and clean [0.5, 1.0] ms inner refractory core.
+        near_id_ok = False
+        if (not border_ok and not os.environ.get('KILOSORT_NO_BORDERLINE_DIP')
+                and ei_cos is not None and ei_cos >= NEAR_ID_EI_COS
+                and ei_norm_ratio is not None and ei_norm_ratio >= NEAR_ID_NORM_RATIO
+                and obs <= NEAR_ID_MAX_RATIO * exp):
+            oc, ec = refractory_counts(ta, tbc, fs, lo_ms=SHADOW_MS, hi_ms=CORE_REF_MS)
+            near_id_ok = no_excess(oc, ec)
+        if border_ok or near_id_ok:
             s = sep() if sep is not None else None
             st['separable'] = s
             if s is None:
                 return False, 'borderline_dip_undecided', st
             return (not s), ('borderline_dip_same' if not s else 'borderline_dip_separable'), st
         return False, 'no_dip', st
+
     if not no_excess(obs, exp):
         return False, 'low_power_excess', st
     s = sep() if sep is not None else None
@@ -259,7 +263,7 @@ def _pitch(xy):
 
 
 def ei_batches(ib, clu, n_units, n_batches):
-    """The batch subset the EIs are averaged from (see EI_BASE_BATCHES)."""
+    """Batch subset for EI averaging: uniform coverage plus rare-unit batches."""
     nb = int(n_batches)
     base = np.unique(np.linspace(0, nb - 1, min(nb, EI_BASE_BATCHES)).round().astype(np.int64))
     inb = np.zeros(nb, bool)
@@ -281,22 +285,32 @@ def ei_batches(ib, clu, n_units, n_batches):
     return np.flatnonzero(inb)
 
 
-def ei_similarity(E, pairs, max_lag, chunk=512):
-    """Lag-aligned cosine of E[i], E[j] for each pair, |lag| <= max_lag.
+def _focus_ei_channels(E, k_top=EI_TOP_CHANS):
+    """Keep at most the top `k_top` channels per unit so high-channel-count arrays
+    do not attenuate small-unit cosines with baseline noise across hundreds of channels."""
+    if E.shape[1] <= k_top or os.environ.get('KILOSORT_NO_LOCAL_EI_COS'):
+        return E
+    ch_e = E.pow(2).sum(2)
+    top_idx = torch.topk(ch_e, k_top, dim=1).indices
+    mask = torch.zeros_like(ch_e, dtype=torch.bool)
+    mask.scatter_(1, top_idx, True)
+    return E * mask.unsqueeze(2)
 
-    lag: E[j][tau] best matches E[i][tau + lag]. Returns (cos, lag) numpy.
-    """
-    n, C, T = E.shape
-    nrm = E.pow(2).sum((1, 2)).sqrt()
+
+def ei_similarity(E, pairs, max_lag, chunk=512):
+    """Lag-aligned cosine of active-support E[i], E[j] for each pair, |lag| <= max_lag."""
+    Ef = _focus_ei_channels(E)
+    _, _, T = Ef.shape
+    nrm = Ef.pow(2).sum((1, 2)).sqrt()
     out = np.zeros(len(pairs))
     lags = np.zeros(len(pairs), np.int64)
     if len(pairs) == 0:
         return out, lags
-    P = torch.as_tensor(np.asarray(pairs), device=E.device)
+    P = torch.as_tensor(np.asarray(pairs), device=Ef.device)
     L = list(range(-max_lag, max_lag + 1))
     for s in range(0, P.shape[0], chunk):
         i, j = P[s:s + chunk, 0], P[s:s + chunk, 1]
-        A, B = E[i], E[j]
+        A, B = Ef[i], Ef[j]
         r = torch.stack([
             (A[:, :, l:] * B[:, :, :T - l]).sum((1, 2)) if l >= 0 else
             (A[:, :, :T + l] * B[:, :, -l:]).sum((1, 2)) for l in L], 1)
@@ -307,8 +321,7 @@ def ei_similarity(E, pairs, max_lag, chunk=512):
 
 
 def _clips(ops, bfile, times, chans, device):
-    """Whitened clips (n, len(chans), nt), trough at nt0min, for spikes at `times`
-    (one entry per request: list of (times int64, chans)). Returns a list of arrays."""
+    """Whitened clips (n, len(chans), nt) for spikes at `times` across one sequential pass."""
     nt = int(ops['nt'])
     NTpad = int(bfile.NT) + 2 * int(bfile.nt)
     tw = torch.arange(-(nt // 2), nt // 2 + 1, device=device)
@@ -319,14 +332,12 @@ def _clips(ops, bfile, times, chans, device):
         fake[:, 0] = t
         ib, xy1 = ei_peel._batch_positions(ops, bfile, fake, 'peel')
         ok = (xy1 - nt // 2 >= 0) & (xy1 + nt // 2 < NTpad)
-        ib_ok = ib[ok]
-        xy1_ok = xy1[ok]
+        ib_ok, xy1_ok = ib[ok], xy1[ok]
         c_t = torch.as_tensor(np.asarray(c), device=device)
         reqs.append((ib_ok, xy1_ok, c_t))
         if ib_ok.size:
             b_ord = np.argsort(ib_ok, kind='stable')
-            ib_s = ib_ok[b_ord]
-            xy_s = xy1_ok[b_ord]
+            ib_s, xy_s = ib_ok[b_ord], xy1_ok[b_ord]
             ub, starts = np.unique(ib_s, return_index=True)
             ends = np.r_[starts[1:], xy_s.size]
             for b, s0, s1 in zip(ub, starts, ends):
@@ -347,12 +358,60 @@ def _clips(ops, bfile, times, chans, device):
 
 
 def _features(Xa, Xb):
-    """Rows = spikes of a then b; columns = top SEP_PCS PCs of the pooled clips, then 1."""
+    """Legacy pooled-SVD feature helper kept for unit-test compatibility."""
     Z = np.concatenate([Xa.reshape(len(Xa), -1), Xb.reshape(len(Xb), -1)]).astype(np.float64)
     Z -= Z.mean(0)
     _, _, Vt = np.linalg.svd(Z, full_matrices=False)
-    F = Z @ Vt[:SEP_PCS].T
+    F = Z @ Vt[:6].T
     return np.concatenate([F, np.ones((F.shape[0], 1))], 1)
+
+
+def _separable_clips(Xa, Xb):
+    """Fold-isolated out-of-sample waveform separability test on clips `Xa`, `Xb`.
+
+    Within each training fold, builds an orthonormal basis spanning the exact class-mean
+    difference `mu_b - mu_a` plus the top `SEP_PCS` within-class residual PCs so small
+    minor populations never fall below the high-dimensional PCA phase transition and test
+    folds never leak into basis selection.
+    """
+    if min(len(Xa), len(Xb)) == 0:
+        return None
+    Za = Xa.reshape(len(Xa), -1).astype(np.float64)
+    Zb = Xb.reshape(len(Xb), -1).astype(np.float64)
+    Z = np.r_[Za, Zb]
+    labels = np.r_[-np.ones(len(Za)), np.ones(len(Zb))]
+    if labels.size < 2 * _SPLIT_MIN_MINOR:
+        return None
+    if os.environ.get('KILOSORT_NO_FOLD_SUBSPACE_SEP'):
+        return _size_aware_split(heldout_projection(_features(Xa, Xb), labels), labels)
+
+    pos, neg = labels > 0, labels < 0
+    if min(pos.sum(), neg.sum()) < _HELDOUT_MIN_CLASS:
+        F = _features(Xa, Xb)
+        return _size_aware_split(F @ _ridge_direction(F, labels), labels)
+
+    fold = np.zeros(labels.size, dtype=bool)
+    for m in (pos, neg):
+        fold[np.flatnonzero(m)[1::2]] = True
+    xproj = np.empty(labels.size, dtype=np.float64)
+    for f in (fold, ~fold):
+        tr = ~f
+        Z_tr, y_tr = Z[tr], labels[tr]
+        ma = Z_tr[y_tr < 0].mean(0)
+        mb = Z_tr[y_tr > 0].mean(0)
+        diff = mb - ma
+        dn = float(np.linalg.norm(diff))
+        d_vec = (diff / dn)[None, :] if dn > 1e-12 else np.zeros((1, Z.shape[1]))
+        W_tr = np.where((y_tr < 0)[:, None], Z_tr - ma, Z_tr - mb)
+        if dn > 1e-12:
+            W_tr = W_tr - (W_tr @ d_vec.T) @ d_vec
+        _, _, Vt = np.linalg.svd(W_tr, full_matrices=False)
+        B = np.vstack([d_vec, Vt[:min(SEP_PCS, Vt.shape[0])]])
+        Q, _ = np.linalg.qr(B.T)
+        Xs_tr = np.c_[Z_tr @ Q, np.ones(Z_tr.shape[0])]
+        Xs_te = np.c_[Z[f] @ Q, np.ones(int(f.sum()))]
+        xproj[f] = Xs_te @ _ridge_direction(Xs_tr, y_tr)
+    return _size_aware_split(xproj, labels)
 
 
 def _sample_rows(rows, k):
@@ -362,13 +421,8 @@ def _sample_rows(rows, k):
 
 
 def find_merges(ops, bfile, st, clu, n_units, device, E=None, cnt=None, shift=None,
-                info=None):
-    """Return (target, offset, dropped, log): target[u] = the unit u's spikes go to,
-    offset[u] = samples to subtract from u's spike times, dropped = bool per row of st
-    (double detections removed), log = list of dicts (one per pair tested).
-    info: optional dict, filled with main (EI main channel per unit, -1 without an EI),
-    cand (every candidate pair within PITCHES pitches: pairs, dist, cos) and skipped
-    (pairs already in one group when their turn came)."""
+                info=None, Wall=None):
+    """Find same-neuron merges and duplicate drops across candidate EI pairs."""
     tic = time.time()
     fs = float(ops['fs'])
     t_all = np.asarray(st[:, 0]).astype(np.int64)
@@ -389,24 +443,32 @@ def find_merges(ops, bfile, st, clu, n_units, device, E=None, cnt=None, shift=No
     shift = torch.as_tensor(shift).cpu().numpy().astype(np.int64)
     xy = np.stack([np.asarray(ops['probe']['xc']), np.asarray(ops['probe']['yc'])], 1).astype(float)
     pitch = _pitch(xy)
-    energy = E.pow(2).sum(2)                                  # (n, C)
+    energy = E.pow(2).sum(2)
     alive = ((torch.as_tensor(cnt) >= ei_peel.MIN_SPIKES).numpy()
              & (energy.sum(1) > 0).cpu().numpy())
-    main = energy.argmax(1).cpu().numpy()
+    # Restrict main channel to Wall's local neighborhood when available so far noise channels never win
+    if Wall is not None and Wall.shape[0] == n_units and Wall.shape[1] == E.shape[1]:
+        w_mask = (torch.as_tensor(Wall, device=E.device).float().pow(2).sum(2) > 0)
+        e_masked = torch.where(w_mask, energy, torch.zeros_like(energy))
+        has_local = e_masked.sum(1) > 0
+        main = torch.where(has_local, e_masked.argmax(1), energy.argmax(1)).cpu().numpy()
+    else:
+        main = energy.argmax(1).cpu().numpy()
     pos = xy[main]
     idx = np.flatnonzero(alive)
     d = np.hypot(*(pos[idx][:, None, :] - pos[idx][None, :, :]).transpose(2, 0, 1))
     ii, jj = np.nonzero(np.triu(d <= PITCHES * pitch * (1 + 1e-6), 1))
     pairs = np.stack([idx[ii], idx[jj]], 1) if ii.size else np.zeros((0, 2), np.int64)
+    pair_dist = np.asarray(d[ii, jj], dtype=float) if ii.size else np.zeros(0, dtype=float)
     max_lag = max(1, _samples(EI_LAG_MS, fs))
     cos, lag = ei_similarity(E, pairs, max_lag)
     if info is not None:
         info['main'] = np.where(alive, main, -1).astype(np.int64)
-        info['cand'] = dict(pairs=np.asarray(pairs).copy(), dist=np.asarray(d[ii, jj]).copy(),
+        info['cand'] = dict(pairs=np.asarray(pairs).copy(), dist=pair_dist.copy(),
                             cos=np.asarray(cos).copy())
         info['skipped'] = []
     keep = cos >= EI_COS
-    pairs, cos, lag = pairs[keep], cos[keep], lag[keep]
+    pairs, pair_dist, cos, lag = pairs[keep], pair_dist[keep], cos[keep], lag[keep]
     logger.info(f'same-neuron candidates: {keep.size} unit pairs within {PITCHES:g} pitches '
                 f'({pitch:.0f} um), {int(keep.sum())} with EI cosine >= {EI_COS}')
 
@@ -414,8 +476,9 @@ def find_merges(ops, bfile, st, clu, n_units, device, E=None, cnt=None, shift=No
     edges = np.searchsorted(clu[by_unit], np.arange(n_units + 1))
     rows_of = lambda u: by_unit[edges[u]:edges[u + 1]]
     trains = {}
-
-    dropped = np.zeros(t_all.size, bool)               # double detections removed from b
+    group_trains = {}
+    dropped = np.zeros(t_all.size, bool)
+    sh = _samples(SHADOW_MS, fs)
 
     def live_rows(u):
         r = rows_of(u)
@@ -428,42 +491,50 @@ def find_merges(ops, bfile, st, clu, n_units, device, E=None, cnt=None, shift=No
 
     n_sp = np.diff(edges)
     root = np.arange(n_units)
-    off = np.zeros(n_units, np.int64)                    # t_u = t_root + off[u] for one event
+    off = np.zeros(n_units, np.int64)
     members = {u: [u] for u in range(n_units)}
     group_n = n_sp.copy()
 
     def group_train(r):
         if len(members[r]) == 1:
             return train(r)
-        return np.sort(np.concatenate([train(m) - off[m] for m in members[r]]))
+        if r not in group_trains:
+            group_trains[r] = np.sort(np.concatenate([train(m) - off[m] for m in members[r]]))
+        return group_trains[r]
 
-    def sep_rows(u):
-        r = rows_of(u)
-        return r[in_sel[np.clip(ib_all[r], 0, in_sel.size - 1)]]
+    def sep_rows(u, exclude_near=None, o_ab=0):
+        r = live_rows(u)
+        if exclude_near is not None and r.size:
+            r = r[~near(exclude_near, t_all[r] - o_ab, sh)]
+        r_sel = r[in_sel[np.clip(ib_all[r], 0, in_sel.size - 1)]]
+        return r_sel if r_sel.size >= _SPLIT_MIN_MINOR else r
 
     def pair_offset(k):
-        # j's spike times minus i's for one event: lag - shift_j + shift_i
         i, j = int(pairs[k, 0]), int(pairs[k, 1])
         return i, j, int(lag[k]) - int(shift[j]) + int(shift[i])
 
-    ei_norm = E.pow(2).sum((1, 2)).sqrt().cpu().numpy()
+    Ef = _focus_ei_channels(E)
+    ei_norm = Ef.pow(2).sum((1, 2)).sqrt().cpu().numpy()
     order = np.argsort(-cos, kind='stable')
-    # The waveform test needs clips from the data: collect every pair that needs it
-    # on the initial trains and read the batches once.
-    need = []
+
+    # Pre-fetch all initial waveform-test pairs (both full `sep` and `dd_rest`) in one batch pass
+    UND_FULL = ('low_power_undecided', 'borderline_dip_undecided', 'dip_amp_undecided')
+    need_reqs = []
     for k in order:
         i, j, o_ij = pair_offset(k)
         a, b, o_ab = (i, j, o_ij) if n_sp[i] >= n_sp[j] else (j, i, -o_ij)
         nr = float(min(ei_norm[i], ei_norm[j]) / max(ei_norm[i], ei_norm[j], 1e-12))
         _, r0, _ = decide(train(a), train(b), fs, offset=o_ab,
-                          ei_cos=float(cos[k]), ei_norm_ratio=nr)
-        if r0 in ('low_power_undecided', 'borderline_dip_undecided', 'dip_amp_undecided'):
-            need.append((a, b, o_ab))
+                          ei_cos=float(cos[k]), ei_norm_ratio=nr, dist_um=float(pair_dist[k]))
+        if r0 in UND_FULL:
+            need_reqs.append(('full', a, b, o_ab, None))
+        elif r0 == 'dd_rest_undecided':
+            need_reqs.append(('rest', a, b, o_ab, train(a)))
+
     tic = time.time()
-    sep_cache = _separable_many(ops, bfile, E, need, sep_rows, t_all, ib_all, device)
-    logger.info(f'same-neuron waveform test: {len(need)} low-power pairs ({time.time() - tic:.1f}s)')
-    miss_cache = {}
-    sh = _samples(SHADOW_MS, fs)
+    sep_cache = _separable_many(ops, bfile, E, need_reqs, sep_rows, t_all, ib_all, device)
+    logger.info(f'same-neuron waveform test: {len(need_reqs)} pairs ({time.time() - tic:.1f}s)')
+
     log = []
     for pos_idx, k in enumerate(order):
         i, j, o_ij = pair_offset(k)
@@ -472,66 +543,66 @@ def find_merges(ops, bfile, st, clu, n_units, device, E=None, cnt=None, shift=No
             if info is not None:
                 info['skipped'].append((i, j))
             continue
-        # frame of rj relative to ri: t_rj = t_ri + O
         O = off[i] + o_ij - off[j]
         if group_n[ri] >= group_n[rj]:
             A, B, O_ab = ri, rj, O
         else:
             A, B, O_ab = rj, ri, -O
         a_u, b_u = (i, j) if A == ri else (j, i)
-        o_u = o_ij if a_u == i else -o_ij          # b_u's spike times minus a_u's
+        o_u = o_ij if a_u == i else -o_ij
+        dist_k = float(pair_dist[k])
+        nr = float(min(ei_norm[i], ei_norm[j]) / max(ei_norm[i], ei_norm[j], 1e-12))
 
-        def sep(a_u=a_u, b_u=b_u, o_u=o_u, pos_idx=pos_idx):
-            key = (min(a_u, b_u), max(a_u, b_u))
+        def _fetch_missing(mode_req, a_u=a_u, b_u=b_u, o_u=o_u, A=A, O_ab=O_ab, pos_idx=pos_idx):
+            key = (mode_req, a_u, b_u)
             if key in sep_cache:
                 return sep_cache[key]
-            okey = (a_u, b_u)
-            if okey not in miss_cache:
-                # Batch-fetch this miss together with remaining uncached low-power
-                # candidates in one pass over the binary (keyed by ordered (a, b)
-                # so output is strictly identical even if group sizes later swap).
-                batch_reqs = [(a_u, b_u, o_u)]
-                seen = {okey}
-                for k2 in order[pos_idx + 1:]:
-                    i2, j2, o_ij2 = pair_offset(k2)
-                    ri2, rj2 = root[i2], root[j2]
-                    if ri2 == rj2:
-                        continue
-                    O2 = off[i2] + o_ij2 - off[j2]
-                    if abs(O2) >= sh:
-                        continue
-                    if group_n[ri2] >= group_n[rj2]:
-                        A2, B2, O_ab2 = ri2, rj2, O2
-                    else:
-                        A2, B2, O_ab2 = rj2, ri2, -O2
-                    a2, b2 = (i2, j2) if A2 == ri2 else (j2, i2)
-                    o2 = o_ij2 if a2 == i2 else -o_ij2
-                    key2 = (min(a2, b2), max(a2, b2))
-                    okey2 = (a2, b2)
-                    if key2 in sep_cache or okey2 in miss_cache or okey2 in seen:
-                        continue
-                    nr2 = float(min(ei_norm[i2], ei_norm[j2]) / max(ei_norm[i2], ei_norm[j2], 1e-12))
-                    _, r2, _ = decide(group_train(A2), group_train(B2), fs, offset=O_ab2,
-                                      ei_cos=float(cos[k2]), ei_norm_ratio=nr2)
-                    if r2 in ('low_power_undecided', 'borderline_dip_undecided', 'dip_amp_undecided'):
-                        seen.add(okey2)
-                        batch_reqs.append((a2, b2, o2))
-                miss_cache.update(_separable_many(
-                    ops, bfile, E, batch_reqs, sep_rows, t_all, ib_all, device,
-                    ordered_key=True))
-            return miss_cache[okey]
+            excl = group_train(A) if mode_req == 'rest' else None
+            batch_reqs = [(mode_req, a_u, b_u, o_u, excl)]
+            seen = {key}
+            for k2 in order[pos_idx + 1:]:
+                i2, j2, o_ij2 = pair_offset(k2)
+                ri2, rj2 = root[i2], root[j2]
+                if ri2 == rj2:
+                    continue
+                O2 = off[i2] + o_ij2 - off[j2]
+                if group_n[ri2] >= group_n[rj2]:
+                    A2, B2, O_ab2 = ri2, rj2, O2
+                else:
+                    A2, B2, O_ab2 = rj2, ri2, -O2
+                a2, b2 = (i2, j2) if A2 == ri2 else (j2, i2)
+                o2 = o_ij2 if a2 == i2 else -o_ij2
+                nr2 = float(min(ei_norm[i2], ei_norm[j2]) / max(ei_norm[i2], ei_norm[j2], 1e-12))
+                _, r2, _ = decide(group_train(A2), group_train(B2), fs, offset=O_ab2,
+                                  ei_cos=float(cos[k2]), ei_norm_ratio=nr2, dist_um=float(pair_dist[k2]))
+                if r2 in UND_FULL:
+                    k_cand = ('full', a2, b2)
+                    if k_cand not in sep_cache and k_cand not in seen:
+                        seen.add(k_cand)
+                        batch_reqs.append(('full', a2, b2, o2, None))
+                elif r2 == 'dd_rest_undecided':
+                    k_cand = ('rest', a2, b2)
+                    if k_cand not in sep_cache and k_cand not in seen:
+                        seen.add(k_cand)
+                        batch_reqs.append(('rest', a2, b2, o2, group_train(A2)))
+            sep_cache.update(_separable_many(ops, bfile, E, batch_reqs, sep_rows, t_all, ib_all, device))
+            return sep_cache[key]
 
-        nr = float(min(ei_norm[i], ei_norm[j]) / max(ei_norm[i], ei_norm[j], 1e-12))
-        ok, rule, stats = decide(group_train(A), group_train(B), fs, offset=O_ab, sep=sep,
-                                 ei_cos=float(cos[k]), ei_norm_ratio=nr)
+        sep_fn = lambda: _fetch_missing('full')
+        sep_rest_fn = lambda: _fetch_missing('rest')
+
+        ok, rule, stats = decide(group_train(A), group_train(B), fs, offset=O_ab,
+                                 sep=sep_fn, sep_rest=sep_rest_fn,
+                                 ei_cos=float(cos[k]), ei_norm_ratio=nr, dist_um=dist_k)
         stats.update(a=int(A), b=int(B), unit_a=int(a_u), unit_b=int(b_u),
                      ei_cos=round(float(cos[k]), 4), rule=rule, merged=bool(ok))
         log.append(stats)
         if rule == 'dd_drop' and len(members[B]) == 1:
             rb = live_rows(B)
-            dup = near(group_train(A), t_all[rb] - O_ab, _samples(SHADOW_MS, fs))
+            dup = near(group_train(A), t_all[rb] - O_ab, sh)
             dropped[rb[dup]] = True
             trains.pop(B, None)
+            group_trains.pop(B, None)
             group_n[B] -= int(dup.sum())
             stats['dropped'] = int(dup.sum())
         if not ok:
@@ -543,36 +614,33 @@ def find_merges(ops, bfile, st, clu, n_units, device, E=None, cnt=None, shift=No
         members[B] = []
         group_n[A] += group_n[B]
         group_n[B] = 0
-    target = root.copy()
-    return target, off, dropped, log
+        group_trains.pop(A, None)
+        group_trains.pop(B, None)
+    return root.copy(), off, dropped, log
 
 
-def _separable_many(ops, bfile, E, reqs, rows_of, t_all, ib_all, device, ordered_key=False):
-    """Held-out separability of the waveforms of each (a, b, offset b - a) in reqs.
-    Returns {(min, max) or (a, b): True / False / None (too few spikes)}. One pass over the
-    batches; a's spikes come from the batches that hold b's (b is the small unit)."""
+def _separable_many(ops, bfile, E, reqs, sep_rows_fn, t_all, ib_all, device):
+    """Evaluate out-of-sample waveform separability for `(mode, a, b, offset, excl)` requests."""
     if not reqs:
         return {}
     times, chans = [], []
-    for a, b, o in reqs:
+    for mode, a, b, o, excl in reqs:
         k = min(SEP_CHANS, E.shape[1])
         ch = np.union1d(torch.topk(E[a].pow(2).sum(1), k).indices.cpu().numpy(),
                         torch.topk(E[b].pow(2).sum(1), k).indices.cpu().numpy())
-        rb = _sample_rows(rows_of(b), SEP_SPIKES)
-        ra = rows_of(a)
-        ra = _sample_rows(ra[np.isin(ib_all[ra], np.unique(ib_all[rb]))], SEP_SPIKES)
+        rb = _sample_rows(sep_rows_fn(b, exclude_near=excl, o_ab=o), SEP_SPIKES)
+        ra = sep_rows_fn(a)
+        if rb.size:
+            ra_same_b = ra[np.isin(ib_all[ra], np.unique(ib_all[rb]))]
+            if ra_same_b.size >= _SPLIT_MIN_MINOR:
+                ra = ra_same_b
+        ra = _sample_rows(ra, SEP_SPIKES)
         times += [np.sort(t_all[ra]), np.sort(t_all[rb]) - o]
         chans += [ch, ch]
     X = _clips(ops, bfile, times, chans, device)
     out = {}
-    for k, (a, b, o) in enumerate(reqs):
-        key = (a, b) if ordered_key else (min(a, b), max(a, b))
-        Xa, Xb = X[2 * k], X[2 * k + 1]
-        if min(len(Xa), len(Xb)) == 0:
-            out[key] = None
-            continue
-        labels = np.r_[-np.ones(len(Xa)), np.ones(len(Xb))]
-        out[key] = separable(_features(Xa, Xb), labels)
+    for idx, (mode, a, b, _, _) in enumerate(reqs):
+        out[(mode, a, b)] = _separable_clips(X[2 * idx], X[2 * idx + 1])
     return out
 
 
@@ -581,10 +649,7 @@ PAIR_COLS = ('unit_a', 'unit_b', 'final_a', 'final_b', 'dist_um', 'ei_cos', 'out
 
 
 def pairs_table(info, log, target):
-    """One row per candidate pair (EI main channels within PITCHES pitches). unit_a/b are the
-    units before the merge, final_a/b after it (the exported cluster ids). outcome is the
-    decide() rule of a tested pair (the merge rule, or why it failed), 'ei_cos_below' (cosine
-    under EI_COS, not tested) or 'already_one_group' (joined through other pairs first)."""
+    """Build diagnostic table of all candidate pairs within `PITCHES` pitches."""
     cand = info.get('cand')
     if cand is None:
         return []
@@ -613,7 +678,6 @@ def pairs_table(info, log, target):
 
 
 def write_pairs_table(results_dir, rows):
-    """results_dir/same_neuron_pairs.tsv, one line per pairs_table row."""
     with open(os.path.join(str(results_dir), 'same_neuron_pairs.tsv'), 'w') as f:
         f.write('\t'.join(PAIR_COLS) + '\n')
         for r in rows:
@@ -621,11 +685,7 @@ def write_pairs_table(results_dir, rows):
 
 
 def apply_merges(ops, st, clu, tF, Wall, target, off, shadow, dropped=None, inplace=False):
-    """Remove dropped rows; relabel, move and de-duplicate spikes of merged units; drop
-    absorbed units from Wall and renumber. Rows stay aligned and sorted by time.
-    inplace=True permutes CPU `tF` in-place via `permute_rows_inplace` to avoid
-    allocating a second ~20-36 GB copy on 80M-spike recordings.
-    Returns (st, clu, tF, Wall, n_duplicates_removed)."""
+    """Remove dropped duplicates; align, relabel, deduplicate, and compact merged units."""
     from kilosort.template_matching import roll_features
     from kilosort.utils import permute_rows_inplace
     n_units = int(Wall.shape[0])
@@ -634,9 +694,7 @@ def apply_merges(ops, st, clu, tF, Wall, target, off, shadow, dropped=None, inpl
     n_drop = int(dropped.sum()) if dropped is not None else 0
     if moved.size == 0 and n_drop == 0:
         return st, clu.astype('int32'), tF, Wall, 0
-    # Compose dropped, time-sort, and duplicate-removal masks on lightweight 1D/2D
-    # arrays so the large tF tensor (up to ~20 GB on 80M spikes) is gathered ONCE
-    # instead of three times.
+
     orig = np.flatnonzero(~dropped) if n_drop else np.arange(clu.size, dtype=np.int64)
     st_live = st[orig].copy()
     clu_old = clu[orig]
@@ -646,14 +704,11 @@ def apply_merges(ops, st, clu, tF, Wall, target, off, shadow, dropped=None, inpl
         is_moved[moved] = True
         m_rows = np.flatnonzero(is_moved[clu_old])
         if m_rows.size:
-            dts = off[clu_old[m_rows]]
-            st_live[m_rows, 0] -= dts
+            st_live[m_rows, 0] -= off[clu_old[m_rows]]
             clu_live[m_rows] = target[clu_old[m_rows]]
     by_time = np.argsort(st_live[:, 0], kind='stable')
-    st_live = st_live[by_time]
-    clu_live = clu_live[by_time]
-    clu_old = clu_old[by_time]
-    orig = orig[by_time]
+    st_live, clu_live, clu_old, orig = st_live[by_time], clu_live[by_time], clu_old[by_time], orig[by_time]
+
     merged = np.zeros(n_units, bool)
     merged[target[moved]] = True
     rows = np.flatnonzero(merged[clu_live])
@@ -666,12 +721,8 @@ def apply_merges(ops, st, clu, tF, Wall, target, off, shadow, dropped=None, inpl
     n_dup = n_rem + n_drop
     if n_rem:
         kk = np.flatnonzero(keep)
-        st_live = st_live[kk]
-        clu_live = clu_live[kk]
-        clu_old = clu_old[kk]
-        orig = orig[kk]
-    # Single copy/gather of tF (or zero-copy in-place permutation when caller
-    # transfers ownership), then roll features only for surviving shifted spikes.
+        st_live, clu_live, clu_old, orig = st_live[kk], clu_live[kk], clu_old[kk], orig[kk]
+
     if inplace and torch.is_tensor(tF) and not tF.is_cuda and tF.is_contiguous():
         n_orig = int(tF.shape[0])
         if orig.size == n_orig:
@@ -683,6 +734,7 @@ def apply_merges(ops, st, clu, tF, Wall, target, off, shadow, dropped=None, inpl
             tF = permute_rows_inplace(tF, perm)[:orig.size]
     else:
         tF = tF[torch.as_tensor(orig, device=tF.device)]
+
     shifted_units = [int(u) for u in moved if int(off[u]) != 0]
     if shifted_units:
         W = ops['wPCA'].contiguous()
@@ -693,11 +745,11 @@ def apply_merges(ops, st, clu, tF, Wall, target, off, shadow, dropped=None, inpl
             s_ord = np.argsort(clu_old[s_rows], kind='stable')
             s_rows = s_rows[s_ord]
             su, starts = np.unique(clu_old[s_rows], return_index=True)
-            ends = np.r_[starts[1:], s_rows.size]
-            for u, s0, s1 in zip(su, starts, ends):
+            for u, s0, s1 in zip(su, starts, np.r_[starts[1:], s_rows.size]):
                 idx = s_rows[s0:s1]
                 scratch = Wall[u:u + 1].clone()
                 tF, _ = roll_features(W, tF, scratch, torch.as_tensor(idx), 0, int(off[u]))
+
     gone = np.zeros(n_units, bool)
     gone[moved] = True
     remap = np.cumsum(~gone) - 1
@@ -707,9 +759,7 @@ def apply_merges(ops, st, clu, tF, Wall, target, off, shadow, dropped=None, inpl
 
 
 def run(ops, bfile, st, clu, tF, Wall, device, results_dir=None):
-    """The step called by run_kilosort._sort. Returns (st, clu, tF, Wall).
-    Also stores ops['same_neuron_main'] (EI main channel of each final unit, see below) and
-    writes results_dir/same_neuron_pairs.tsv when results_dir is given."""
+    """Run post-peel impure-cluster resplit followed by same-neuron merge and dedup."""
     ops.pop('same_neuron_main', None)
     if disabled():
         logger.info('same-neuron merge skipped (KILOSORT_NO_SAME_NEURON_MERGE)')
@@ -719,16 +769,15 @@ def run(ops, bfile, st, clu, tF, Wall, device, results_dir=None):
     tic = time.time()
     n_units = int(Wall.shape[0])
     info = {}
-    target, off, dropped, log = find_merges(ops, bfile, st, clu, n_units, device, info=info)
+    target, off, dropped, log = find_merges(ops, bfile, st, clu, n_units, device,
+                                            info=info, Wall=Wall)
     fs = float(ops['fs'])
     st, clu, tF, Wall, n_dup = apply_merges(ops, st, clu, tF, Wall, target, off,
                                             _samples(SHADOW_MS, fs), dropped,
                                             inplace=True)
     from kilosort.template_matching import drop_spikes_outside_recording
     st, clu, tF = drop_spikes_outside_recording(st, clu, tF, bfile.n_samples, 'same-neuron merge')
-    # One main-channel definition: the EI energy argmax that the candidate distance above
-    # uses. A merged unit keeps its root's; -1 = no EI (too few spikes). The axonal labeller
-    # (io.save_to_phy) measures its distances with these.
+
     roots = np.flatnonzero(np.asarray(target) == np.arange(n_units))
     if roots.size == int(Wall.shape[0]):
         ops['same_neuron_main'] = info['main'][roots]

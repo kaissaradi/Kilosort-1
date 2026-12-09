@@ -181,3 +181,78 @@ def test_resplit_large_cluster_chunked_path():
     assert np.all(clu2[nA + nB:] == 1)
     assert (clu2[:nA] == 0).mean() > 0.99
     assert (clu2[nA:nA + nB] == 2).mean() > 0.99
+
+
+def test_resplit_never_splits_unimodal_poisson_or_periodic_drift_neuron():
+    """Post-selection regression: a unimodal (or drift-elongated) single neuron even with
+    Poisson refractory violations must NEVER split, and periodic probe drift must veto."""
+    rng = np.random.default_rng(101)
+    ops = _base_ops()
+    fs = ops['fs']
+    nC, n_pcs = 8, 6
+
+    # Unit 0: 3000-spike unimodal Poisson train (has random ISIs < 1.5 ms, exp ~ 45, obs ~ 45!)
+    # Old circular fit+eval gave dp ~ 2.65 and falsely split via Rule 2!
+    t_u = np.sort(rng.integers(1000, int(120 * fs), size=3000)).astype(np.int64)
+    w_u = np.zeros((nC, n_pcs), dtype=np.float32); w_u[0, 0] = 20.0
+    F_u = w_u[None] + rng.normal(0.0, 1.0, (3000, nC, n_pcs)).astype(np.float32)
+
+    # Unit 1: Periodic sinusoidal drift neuron (alternates between two states every 30 s over 600 s!)
+    t_p = np.cumsum(rng.integers(int(0.004 * fs), int(0.15 * fs), size=2000)).astype(np.int64)
+    batch_size = 20000
+    n_batches = int(t_p.max() // batch_size) + 2
+    dshift = 10.0 * np.sin(2.0 * np.pi * np.arange(n_batches) / 60.0)
+    ops['dshift'] = dshift
+    ops['batch_size'] = batch_size
+    high_drift = dshift[t_p // batch_size] > 0
+    w_hi = np.zeros((nC, n_pcs), dtype=np.float32); w_hi[0, 0] = 22.0
+    w_lo = np.zeros((nC, n_pcs), dtype=np.float32); w_lo[2, 0] = 22.0
+    F_p = np.where(high_drift[:, None, None], w_hi[None], w_lo[None]) + rng.normal(0.0, 1.0, (2000, nC, n_pcs)).astype(np.float32)
+
+    times = np.concatenate([t_u, t_p])
+    tmpls = np.r_[np.full(3000, 4, np.int64), np.full(2000, 10, np.int64)]
+    clu = np.r_[np.zeros(3000, np.int32), np.ones(2000, np.int32)]
+    tF = torch.from_numpy(np.concatenate([F_u, F_p], axis=0))
+    st = np.column_stack([times, tmpls, np.ones_like(times)])
+    Wall = torch.zeros((2, 16, n_pcs), dtype=torch.float32)
+
+    clu2, Wall2, stats = resplit.run(ops, st, clu, tF, Wall)
+    assert stats['n_splits'] == 0
+    assert Wall2.shape[0] == 2
+
+
+def test_resplit_high_dim_small_minority_recovery_and_unimodal_rejection():
+    """192-D (32 ch x 6 PCs) regression test: symmetric 2-fold 16-PC cross-fit
+    must recover a small ~7% minority (88 vs 1263 spikes, hs5 GT cell 0 regime)
+    while still rejecting a 192-D unimodal Poisson train."""
+    rng = np.random.default_rng(2026)
+    ops = _base_ops(n_chan=32, nC=32)
+    fs = ops['fs']
+    nC, n_pcs = 32, 6
+    n_maj, n_min = 1263, 88
+
+    # Unit 0: real 192-D bimodal mixture with small minority
+    t_maj = np.cumsum(rng.integers(int(0.004 * fs), int(0.12 * fs), size=n_maj)).astype(np.int64)
+    t_min = np.cumsum(rng.integers(int(0.05 * fs), int(1.5 * fs), size=n_min)).astype(np.int64)
+    w_maj = np.zeros((nC, n_pcs), dtype=np.float32); w_maj[0, 0] = 20.0; w_maj[1, 0] = 5.0
+    w_min = np.zeros((nC, n_pcs), dtype=np.float32); w_min[0, 0] = 6.0; w_min[2, 0] = 16.0; w_min[3, 1] = -8.0
+    F_maj = w_maj[None] + rng.normal(0.0, 1.0, (n_maj, nC, n_pcs)).astype(np.float32)
+    F_min = w_min[None] + rng.normal(0.0, 1.0, (n_min, nC, n_pcs)).astype(np.float32)
+
+    # Unit 1: 192-D unimodal Poisson train (must NOT split)
+    t_uni = np.sort(rng.integers(1000, int(120 * fs), size=2000)).astype(np.int64)
+    F_uni = w_maj[None] + rng.normal(0.0, 1.0, (2000, nC, n_pcs)).astype(np.float32)
+
+    times = np.concatenate([t_maj, t_min, t_uni])
+    tmpls = np.r_[np.full(n_maj + n_min, 4, np.int64), np.full(2000, 10, np.int64)]
+    clu = np.r_[np.zeros(n_maj + n_min, np.int32), np.ones(2000, np.int32)]
+    tF = torch.from_numpy(np.concatenate([F_maj, F_min, F_uni], axis=0))
+    st = np.column_stack([times, tmpls, np.ones_like(times)])
+    Wall = torch.zeros((2, 32, n_pcs), dtype=torch.float32)
+
+    clu2, Wall2, stats = resplit.run(ops, st, clu, tF, Wall)
+    assert stats['n_splits'] == 1
+    assert Wall2.shape[0] == 3
+    assert np.all(clu2[n_maj + n_min:] == 1)
+    assert (clu2[:n_maj] == 0).mean() > 0.98
+    assert (clu2[n_maj:n_maj + n_min] == 2).mean() > 0.95

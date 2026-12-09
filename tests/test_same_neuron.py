@@ -604,3 +604,30 @@ def test_dip_amplitude_mismatch_verifies_waveform_separability(monkeypatch):
     monkeypatch.setenv('KILOSORT_NO_DIP_AMP_CHECK', '1')
     ok, rule, _ = sn.decide(a, b, FS, sep=lambda: True, ei_cos=0.91, ei_norm_ratio=0.50)
     assert ok and rule == 'dip'
+
+
+def test_double_detection_vetoes_separable_rest_and_recovers_samesite_offset():
+    rng = np.random.default_rng(202)
+    a = refractory(rng, 20.0)
+    # 70% duplicates of `a` + 60 spikes of a distinct waveform-separable neuron (`e2 < MIN_EXP`)
+    dup = a[:140] + 2
+    other = np.sort(rng.choice(np.setdiff1d(np.arange(1000, int(T_S * FS) - 1000, 100), a), 60, replace=False))
+    # Keep `other` outside 1.5 ms of `a` (simulating peel detection shadow!)
+    other = other[~sn.near(a, other, 35)]
+    b = np.sort(np.r_[dup, other])
+    ok, rule, _ = sn.decide(a, b, FS, sep_rest=lambda: True)
+    assert not ok and rule == 'dd_drop'
+    ok_same, rule_same, _ = sn.decide(a, b, FS, sep_rest=lambda: False)
+    assert ok_same and rule_same == 'double_detection'
+
+    # Same-site (dist_um=0.0) trough-vs-rebound split at offset=+14 with share < 0.50 and strong dip
+    full = refractory(rng, 25.0)
+    a_s, b_s = big_first(*split(rng, full, 0.65))
+    b_shifted = np.sort(np.r_[a_s[:int(0.30 * b_s.size)], b_s]) + 14
+    ok_off, rule_off, _ = sn.decide(a_s, b_shifted, FS, offset=14, sep_rest=lambda: False,
+                                    ei_cos=0.96, dist_um=0.0)
+    assert ok_off and rule_off == 'dip'
+    # Different electrode (dist_um=30.0) at offset=+14 remains 'copy_offset'
+    ok_far, rule_far, _ = sn.decide(a_s, b_shifted, FS, offset=14, sep_rest=lambda: False,
+                                    ei_cos=0.96, dist_um=30.0)
+    assert not ok_far and rule_far == 'copy_offset'
