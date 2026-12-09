@@ -219,3 +219,40 @@ def test_resplit_never_splits_unimodal_poisson_or_periodic_drift_neuron():
     clu2, Wall2, stats = resplit.run(ops, st, clu, tF, Wall)
     assert stats['n_splits'] == 0
     assert Wall2.shape[0] == 2
+
+
+def test_resplit_high_dim_small_minority_recovery_and_unimodal_rejection():
+    """192-D (32 ch x 6 PCs) regression test: symmetric 2-fold 16-PC cross-fit
+    must recover a small ~7% minority (88 vs 1263 spikes, hs5 GT cell 0 regime)
+    while still rejecting a 192-D unimodal Poisson train."""
+    rng = np.random.default_rng(2026)
+    ops = _base_ops(n_chan=32, nC=32)
+    fs = ops['fs']
+    nC, n_pcs = 32, 6
+    n_maj, n_min = 1263, 88
+
+    # Unit 0: real 192-D bimodal mixture with small minority
+    t_maj = np.cumsum(rng.integers(int(0.004 * fs), int(0.12 * fs), size=n_maj)).astype(np.int64)
+    t_min = np.cumsum(rng.integers(int(0.05 * fs), int(1.5 * fs), size=n_min)).astype(np.int64)
+    w_maj = np.zeros((nC, n_pcs), dtype=np.float32); w_maj[0, 0] = 20.0; w_maj[1, 0] = 5.0
+    w_min = np.zeros((nC, n_pcs), dtype=np.float32); w_min[0, 0] = 6.0; w_min[2, 0] = 16.0; w_min[3, 1] = -8.0
+    F_maj = w_maj[None] + rng.normal(0.0, 1.0, (n_maj, nC, n_pcs)).astype(np.float32)
+    F_min = w_min[None] + rng.normal(0.0, 1.0, (n_min, nC, n_pcs)).astype(np.float32)
+
+    # Unit 1: 192-D unimodal Poisson train (must NOT split)
+    t_uni = np.sort(rng.integers(1000, int(120 * fs), size=2000)).astype(np.int64)
+    F_uni = w_maj[None] + rng.normal(0.0, 1.0, (2000, nC, n_pcs)).astype(np.float32)
+
+    times = np.concatenate([t_maj, t_min, t_uni])
+    tmpls = np.r_[np.full(n_maj + n_min, 4, np.int64), np.full(2000, 10, np.int64)]
+    clu = np.r_[np.zeros(n_maj + n_min, np.int32), np.ones(2000, np.int32)]
+    tF = torch.from_numpy(np.concatenate([F_maj, F_min, F_uni], axis=0))
+    st = np.column_stack([times, tmpls, np.ones_like(times)])
+    Wall = torch.zeros((2, 32, n_pcs), dtype=torch.float32)
+
+    clu2, Wall2, stats = resplit.run(ops, st, clu, tF, Wall)
+    assert stats['n_splits'] == 1
+    assert Wall2.shape[0] == 3
+    assert np.all(clu2[n_maj + n_min:] == 1)
+    assert (clu2[:n_maj] == 0).mean() > 0.98
+    assert (clu2[n_maj:n_maj + n_min] == 2).mean() > 0.95

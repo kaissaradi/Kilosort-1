@@ -1,4 +1,24 @@
-"""Same-neuron merge and duplicate removal on whitened electrical images and spike trains."""
+"""Same-neuron merge and duplicate removal on whitened electrical images and spike trains.
+
+Why
+---
+On a 30 um mouse sort (20260505A/data019, 1,138 units) pairs of units that are
+one neuron survive every merge of the sort:
+  * split with no shared spikes: similar templates, but too few spikes for the
+    final merge's CCG test to decide;
+  * double detection: most spikes of a small unit sit within +-0.5 ms of a big
+    unit's spikes, with the same EI.
+("Burst" pairs whose EIs match only through the partner's spike 3 ms away are
+not candidates: at one unit's spike times the partner's soma electrode shows no
+deflection, measured on data019 pairs 179/525, 801/815, 38/131.)
+
+Check-only env switches (not user settings):
+  KILOSORT_NO_SAME_NEURON_MERGE=1    skip the entire step
+  KILOSORT_NO_LOCAL_EI_COS=1         revert top-16 EI channel focus & Wall-local anchor
+  KILOSORT_NO_DD_REST_CHECK=1        skip waveform separability veto on dd unmatched remainder
+  KILOSORT_NO_SAMESITE_OFFSET_MERGE=1 skip same-site trough-vs-rebound offset recovery
+  KILOSORT_NO_FOLD_SUBSPACE_SEP=1    revert fold-split held-out separability test
+"""
 import logging
 import os
 import time
@@ -20,32 +40,41 @@ from kilosort.swarmsplitter import (
 
 logger = logging.getLogger(__name__)
 
-PITCHES = 2.0
-EI_COS = 0.85
-EI_LAG_MS = 0.25
-EI_TOP_CHANS = 16
-SHADOW_MS = 0.5
-CORE_REF_MS = 1.0
-REF_MS = 1.5
+# candidates
+PITCHES = 2.0           # EI main channels at most this many electrode pitches apart
+EI_COS = 0.85           # lag-aligned cosine of whitened EIs; data019 labelled pairs:
+                        # 'two cells' max 0.845, 'same cell' passing trains min 0.858
+EI_LAG_MS = 0.25        # largest EI lag searched
+EI_TOP_CHANS = 16       # focus EI cosine on union of top-K channels per unit
+# spike trains (ms)
+SHADOW_MS = 0.5         # detection shadow; also the double-detection window
+CORE_REF_MS = 1.0       # inner refractory window for near-identical split bridge
+REF_MS = 1.5            # refractory window SHADOW_MS..REF_MS
 FLANK_MS = (10.0, 30.0)
-
-MIN_EXP = 10.0
+# decisions
+MIN_EXP = 10.0          # expected refractory pairs needed for the dip rule
 DIP_RATIO = 0.25
 DIP_P = 1e-3
+# Borderline dip (e.g. obs=3/10.02 from a 1-sample lag split with slight
+# contamination): bridge the exp=MIN_EXP cliff by verifying on lag-aligned
+# waveforms via `sep()` plus tight EI similarity & amplitude agreement.
 BORDER_DIP_RATIO = 0.35
 BORDER_DIP_P = 0.02
 BORDER_EI_COS = 0.90
 BORDER_NORM_RATIO = 0.70
+# Near-identical split bridge (strict inner-refractory check when waveforms match closely)
 NEAR_ID_EI_COS = 0.94
 NEAR_ID_NORM_RATIO = 0.80
 NEAR_ID_MAX_RATIO = 0.70
 DD_FRAC = 0.5
-REST_MS = 0.75
-NO_EXCESS = 0.5
-
-SEP_SPIKES = 300
-SEP_CHANS = 6
-SEP_PCS = 5
+REST_MS = 0.75          # double detection: b's other spikes are tested from here to REF_MS
+NO_EXCESS = 0.5         # "no excess": observed <= NO_EXCESS x expected
+# separability test
+SEP_SPIKES = 300        # spikes per unit
+SEP_CHANS = 6           # top EI channels of each unit
+SEP_PCS = 5             # reduced 6 -> 5 for fold-split held-out separability stability
+# EI sampling: every unit gets up to ei_peel.MAX_SPIKES_PER_UNIT spikes from a
+# subset of batches (all 3,700 batches of data019 took 107 s, file not in cache).
 EI_BASE_BATCHES = 400
 EI_MIN_SPIKES = 30
 
