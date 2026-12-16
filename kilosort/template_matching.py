@@ -222,11 +222,21 @@ def prepare_matching(ops, U, return_cache=False):
 
     if not torch.isfinite(U).all():
         U = torch.nan_to_num(U, nan=0.0, posinf=0.0, neginf=0.0)
-    ctc = torch.einsum('ikl, jml, kmt -> ijt', U, U, WtW)
+    M, K, L = U.shape
+    T = WtW.shape[-1]
+    ctc = torch.empty((M, M, T), device=U.device, dtype=U.dtype)
+    Ut = U.reshape(M * K, L)
+    WtW_f = WtW.reshape(K * K, T)
+    chunk = 256
+    for i0 in range(0, M, chunk):
+        i1 = min(i0 + chunk, M)
+        g = (U[i0:i1].reshape(-1, L) @ Ut.T).view(i1 - i0, K, M, K)
+        g = g.permute(0, 2, 1, 3).reshape(-1, K * K)
+        ctc[i0:i1] = (g @ WtW_f).view(i1 - i0, M, T)
 
     nm = (U ** 2).sum(-1).sum(-1)
     s = nm.clamp_min(1e-30).rsqrt()
-    ctc = ctc * s.view(-1, 1, 1)
+    ctc.mul_(s.view(-1, 1, 1))
 
     if not return_cache:
         return ctc
