@@ -128,6 +128,35 @@ def test_distant_resplit_separates_locally_identical_overlapping_somas(monkeypat
     acc = max(float((p_bin == true_ab).mean()), float((p_bin != true_ab).mean()))
     assert acc > 0.98, f"Expected >0.98 separation on distant axons, got {acc:.4f}"
 
+    # EI pre-screen: zero distant energy skips unit without touching bfile
+    E_local_only = torch.zeros((2, n_chan, nt), dtype=torch.float32)
+    E_local_only[0, 0] = torch.from_numpy(12.0 * wave)
+    E_local_only[1, 10] = torch.from_numpy(10.0 * wave)
+    reads = []
+    orig_read = bfile.padded_batch_to_torch
+
+    def _counting_read(ib, ops_arg=None):
+        reads.append(ib)
+        return orig_read(ib, ops_arg)
+
+    bfile.padded_batch_to_torch = _counting_read
+    clu_pre, Wall_pre, stats_pre = resplit.run_distant(
+        ops, bfile, st, clu, tF, Wall, torch.device('cpu'), E=E_local_only)
+    assert stats_pre['done'] and stats_pre['n_candidates'] == 0 and stats_pre['n_splits'] == 0
+    assert len(reads) == 0, f"Expected 0 bfile reads when E has no distant energy, got {len(reads)}"
+    assert np.array_equal(clu_pre, clu) and Wall_pre is Wall
+
+    # EI pre-screen with real distant energy still splits cleanly
+    E_with_far = E_local_only.clone()
+    E_with_far[0, 22] = torch.from_numpy(3.0 * wave)
+    clu_far, Wall_far, stats_far = resplit.run_distant(
+        ops, bfile, st, clu, tF, Wall, torch.device('cpu'), E=E_with_far)
+    assert stats_far['done'] and stats_far['n_splits'] == 1 and Wall_far.shape[0] == 3
+    p_bin_far = (clu_far[true_lbl < 2] == 2).astype(int)
+    acc_far = max(float((p_bin_far == true_ab).mean()), float((p_bin_far != true_ab).mean()))
+    assert acc_far > 0.98
+    bfile.padded_batch_to_torch = orig_read
+
     # Switch disables cleanly
     monkeypatch.setenv('KILOSORT_NO_DISTANT_RESPLIT', '1')
     clu_skip, Wall_skip, stats_skip = resplit.run_distant(ops, bfile, st, clu, tF, Wall, torch.device('cpu'))

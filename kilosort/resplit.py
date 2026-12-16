@@ -544,7 +544,7 @@ DISTANT_MIN_UM = 90.0
 DISTANT_MIN_PITCHES = 3.0
 DISTANT_TOP_CHANS = 16
 DISTANT_MIN_VAR_RATIO = 2.0
-DISTANT_FIT_BATCHES = 150
+DISTANT_FIT_BATCHES = 80
 DISTANT_FIT_SPIKES = 600
 DISTANT_MIN_DP = 3.0
 DISTANT_DRIFT_DP_MAX = 1.25
@@ -580,13 +580,25 @@ def _own_rvi(t_sorted, fs):
     return (obs_u / exp_u if exp_u > 1e-9 else 0.0), int(obs_u), float(exp_u)
 
 
-def run_distant(ops, bfile, st, clu, tF, Wall, device):
+def _iter_bfile_batches(bfile, ops, batch_ids):
+    """Yield (b, X) over `batch_ids` using async prefetch when `bfile` supports it."""
+    if not len(batch_ids):
+        return
+    if getattr(bfile, '_iter_batches_supports_ids', False):
+        yield from zip(batch_ids, bfile.iter_batches(ops, batch_ids=batch_ids))
+    else:
+        for b in batch_ids:
+            yield int(b), bfile.padded_batch_to_torch(int(b), ops)
+
+
+def run_distant(ops, bfile, st, clu, tF, Wall, device, E=None):
     """YASS-inspired distant/axonal EI-channel resplit for proven high-RVI units.
 
     Only inspects units whose own-ACG refractory rate already proves a multi-unit
     mixture (typically 1-4% of units), leaving clean single units completely untouched.
-    Separates overlapping somas with distinct axons and strips passing-axon
-    contamination before `same_neuron.find_merges` runs.
+    When precomputed global whitened EIs `E` are provided (reused from `same_neuron`),
+    units with zero significant EI energy beyond `r_far` are skipped without reading
+    raw clips, keeping overhead minimal on 1D probes.
 
     Check-only switch: `KILOSORT_NO_DISTANT_RESPLIT=1` skips this step.
     """
@@ -633,7 +645,11 @@ def run_distant(ops, bfile, st, clu, tF, Wall, device):
     # Step 1: Identify proven high-RVI impure units (strictly skips clean units)
     Wall_e = (Wall.detach().cpu().float().pow(2).sum(2).numpy()
               if torch.is_tensor(Wall) else (np.asarray(Wall, dtype=np.float32) ** 2).sum(2))
+    E_ch_e = None
+    if E is not None and E.shape[0] == n_units and E.shape[1] == n_chan:
+        E_ch_e = E.detach().cpu().float().pow(2).sum(2).numpy()
     cands = []
+    n_high_rvi = 0
     for u, s, e in zip(uniq_u, starts, ends):
         u_i = int(u)
         n_u = int(e - s)
@@ -645,27 +661,33 @@ def run_distant(ops, bfile, st, clu, tF, Wall, device):
         if (exp_u >= DISTANT_MIN_EXP
                 and obs_u > DISTANT_MIN_RVI * exp_u
                 and float(poisson.sf(obs_u - 1, 0.15 * exp_u)) <= DISTANT_RVI_P):
+            n_high_rvi += 1
             mc = int(np.argmax(Wall_e[u_i]))
             far_ch = np.flatnonzero(np.hypot(*(xy - xy[mc]).T) > r_far)
-            if far_ch.size >= DISTANT_TOP_CHANS:
-                cands.append((u_i, idx_u, rvi, mc, far_ch))
+            if far_ch.size < DISTANT_TOP_CHANS:
+                continue
+            # EI pre-screen: skip units with zero significant global EI energy beyond r_far
+            if E_ch_e is not None and not (E_ch_e[u_i, far_ch] > 0.0).any():
+                continue
+            cands.append((u_i, idx_u, rvi, mc, far_ch))
 
     if not cands:
         elapsed = time.time() - tic
-        logger.info(f'distant-channel resplit: 0 high-RVI candidates ({elapsed:.2f}s)')
-        return clu, Wall, {'done': True, 'n_candidates': 0, 'n_splits': 0, 'runtime': elapsed}
+        logger.info(f'distant-channel resplit: 0/{n_high_rvi} high-RVI units have distant EI energy ({elapsed:.2f}s)')
+        return clu, Wall, {'done': True, 'n_high_rvi': n_high_rvi, 'n_candidates': 0, 'n_splits': 0, 'runtime': elapsed}
 
-    # Step 2: One pass over <= DISTANT_FIT_BATCHES uniform batches to fit distant-channel models
+    # Step 2: One async-prefetched pass over <= DISTANT_FIT_BATCHES uniform batches
     ib_all, xy1_all = ei_peel._batch_positions(ops, bfile, st_arr, 'peel')
     NTpad = int(bfile.NT) + 2 * int(bfile.nt)
     n_batches = int(bfile.n_batches)
-    sel_batches = set(np.linspace(0, n_batches - 1, min(DISTANT_FIT_BATCHES, n_batches), dtype=int).tolist())
+    in_fit = np.zeros(n_batches, dtype=bool)
+    in_fit[np.linspace(0, n_batches - 1, min(DISTANT_FIT_BATCHES, n_batches), dtype=int)] = True
 
     by_b_fit = {}
     for u_i, idx_u, _, _, _ in cands:
         ib_u = ib_all[idx_u]
         xy_u = xy1_all[idx_u]
-        ok = np.isin(ib_u, list(sel_batches)) & (xy_u - nt // 2 >= 0) & (xy_u + nt // 2 < NTpad)
+        ok = in_fit[ib_u] & (xy_u - nt // 2 >= 0) & (xy_u + nt // 2 < NTpad)
         sel = idx_u[ok]
         if sel.size < 2 * MIN_MINOR:
             continue
@@ -676,9 +698,9 @@ def run_distant(ops, bfile, st, clu, tF, Wall, device):
 
     fit_feats = {u_i: [] for u_i, *_ in cands}
     fit_times = {u_i: [] for u_i, *_ in cands}
-    for b in sorted(by_b_fit):
-        X = bfile.padded_batch_to_torch(b, ops)
-        items = by_b_fit[b]
+    fit_b_ids = np.array(sorted(by_b_fit), dtype=np.int64)
+    for b, X in _iter_bfile_batches(bfile, ops, fit_b_ids):
+        items = by_b_fit[int(b)]
         pos = torch.tensor([x[1] for x in items], dtype=torch.int64, device=device)
         clips = X[:, pos[:, None] + tw]  # (n_chan, M, nt)
         proj = torch.einsum('cmt,tp->mcp', clips, wPCA_T).cpu().numpy().astype(np.float32)
@@ -755,10 +777,10 @@ def run_distant(ops, bfile, st, clu, tF, Wall, device):
             row = int(idx_u[loc_k])
             by_b_all.setdefault(int(ib_all[row]), []).append((u_i, int(loc_k), int(xy1_all[row])))
 
-    for b in sorted(by_b_all):
-        X = bfile.padded_batch_to_torch(b, ops)
+    pred_b_ids = np.array(sorted(by_b_all), dtype=np.int64)
+    for b, X in _iter_bfile_batches(bfile, ops, pred_b_ids):
         by_u = {}
-        for u_i, loc_k, p in by_b_all[b]:
+        for u_i, loc_k, p in by_b_all[int(b)]:
             by_u.setdefault(u_i, []).append((loc_k, p))
         for u_i, pts in by_u.items():
             md = models[u_i]

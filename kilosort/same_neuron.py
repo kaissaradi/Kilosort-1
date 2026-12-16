@@ -421,7 +421,7 @@ def _sample_rows(rows, k):
 
 
 def find_merges(ops, bfile, st, clu, n_units, device, E=None, cnt=None, shift=None,
-                info=None, Wall=None):
+                info=None, Wall=None, sel_batches=None):
     """Find same-neuron merges and duplicate drops across candidate EI pairs."""
     tic = time.time()
     fs = float(ops['fs'])
@@ -435,7 +435,8 @@ def find_merges(ops, bfile, st, clu, n_units, device, E=None, cnt=None, shift=No
         logger.info(f'same-neuron EIs from {sel.size} of {int(bfile.n_batches)} batches '
                     f'({time.time() - tic:.1f}s)')
     else:
-        sel = np.arange(int(bfile.n_batches))
+        sel = (np.asarray(sel_batches, dtype=np.int64)
+               if sel_batches is not None else np.arange(int(bfile.n_batches)))
     in_sel = np.zeros(int(bfile.n_batches), bool)
     in_sel[sel] = True
     E = E.float()
@@ -831,12 +832,50 @@ def run(ops, bfile, st, clu, tF, Wall, device, results_dir=None):
         return st, clu, tF, Wall
     from kilosort import resplit
     clu, Wall, _ = resplit.run(ops, st, clu, tF, Wall)
-    clu, Wall, _ = resplit.run_distant(ops, bfile, st, clu, tF, Wall, device)
+    n_units_pre = int(Wall.shape[0])
+    E_pre = cnt_pre = shift_pre = sel_pre = None
+    if n_units_pre > 0:
+        tic_ei = time.time()
+        clu_pre = np.asarray(clu).astype(np.int64)
+        ib_all, _ = ei_peel._batch_positions(ops, bfile, st, 'peel')
+        sel_pre = ei_batches(ib_all, clu_pre, n_units_pre, bfile.n_batches)
+        E_pre, cnt_pre, shift_pre = ei_peel.unit_eis(
+            ops, bfile, st, clu_pre, n_units_pre, 'peel', device=device,
+            return_shift=True, batches=sel_pre)
+        logger.info(f'same-neuron EIs from {sel_pre.size} of {int(bfile.n_batches)} batches '
+                    f'({time.time() - tic_ei:.1f}s)')
+        clu, Wall, dist_info = resplit.run_distant(ops, bfile, st, clu, tF, Wall, device, E=E_pre)
+        n_units = int(Wall.shape[0])
+        if dist_info.get('n_splits', 0) > 0:
+            changed = sorted({s['parent'] for s in dist_info['splits']}
+                             | {s['new_unit'] for s in dist_info['splits']})
+            clu_arr = np.asarray(clu).astype(np.int64)
+            mask_ch = np.isin(clu_arr, changed)
+            remap_ch = {u: idx for idx, u in enumerate(changed)}
+            clu_sub = np.array([remap_ch[int(u)] for u in clu_arr[mask_ch]], dtype=np.int64)
+            sel_upd = ei_batches(ib_all[mask_ch], clu_sub, len(changed), bfile.n_batches)
+            E_upd, cnt_upd, shift_upd = ei_peel.unit_eis(
+                ops, bfile, st[mask_ch], clu_sub, len(changed), 'peel',
+                device=device, return_shift=True, batches=sel_upd)
+            E_full = torch.zeros((n_units, E_pre.shape[1], E_pre.shape[2]),
+                                 dtype=E_pre.dtype, device=E_pre.device)
+            cnt_full = torch.zeros(n_units, dtype=cnt_pre.dtype, device=cnt_pre.device)
+            shift_full = torch.zeros(n_units, dtype=shift_pre.dtype, device=shift_pre.device)
+            E_full[:n_units_pre] = E_pre
+            cnt_full[:n_units_pre] = cnt_pre
+            shift_full[:n_units_pre] = shift_pre
+            ch_t = torch.as_tensor(changed, dtype=torch.int64, device=E_pre.device)
+            E_full[ch_t] = E_upd
+            cnt_full[ch_t] = cnt_upd
+            shift_full[ch_t] = shift_upd
+            E_pre, cnt_pre, shift_pre = E_full, cnt_full, shift_full
+            sel_pre = np.unique(np.concatenate([sel_pre, sel_upd]))
     tic = time.time()
     n_units = int(Wall.shape[0])
     info = {}
     target, off, dropped, log = find_merges(ops, bfile, st, clu, n_units, device,
-                                            info=info, Wall=Wall)
+                                            E=E_pre, cnt=cnt_pre, shift=shift_pre,
+                                            info=info, Wall=Wall, sel_batches=sel_pre)
     fs = float(ops['fs'])
     st, clu, tF, Wall, n_dup = apply_merges(ops, st, clu, tF, Wall, target, off,
                                             _samples(SHADOW_MS, fs), dropped,
