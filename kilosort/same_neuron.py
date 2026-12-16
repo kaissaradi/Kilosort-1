@@ -446,18 +446,22 @@ def find_merges(ops, bfile, st, clu, n_units, device, E=None, cnt=None, shift=No
     energy = E.pow(2).sum(2)
     alive = ((torch.as_tensor(cnt) >= ei_peel.MIN_SPIKES).numpy()
              & (energy.sum(1) > 0).cpu().numpy())
-    # Restrict main channel to Wall's local neighborhood when available so far noise channels never win
+    # Local Wall-anchored main channel protects noisy units from far-channel hijacking.
+    main_glob = energy.argmax(1).cpu().numpy()
     if Wall is not None and Wall.shape[0] == n_units and Wall.shape[1] == E.shape[1]:
         w_mask = (torch.as_tensor(Wall, device=E.device).float().pow(2).sum(2) > 0)
         e_masked = torch.where(w_mask, energy, torch.zeros_like(energy))
         has_local = e_masked.sum(1) > 0
         main = torch.where(has_local, e_masked.argmax(1), energy.argmax(1)).cpu().numpy()
     else:
-        main = energy.argmax(1).cpu().numpy()
+        main = main_glob
     pos = xy[main]
+    pos_glob = xy[main_glob]
+    soma_dist = np.hypot(*(pos - pos_glob).T)
     idx = np.flatnonzero(alive)
     d = np.hypot(*(pos[idx][:, None, :] - pos[idx][None, :, :]).transpose(2, 0, 1))
-    ii, jj = np.nonzero(np.triu(d <= PITCHES * pitch * (1 + 1e-6), 1))
+    r_cand = PITCHES * pitch * (1 + 1e-6)
+    ii, jj = np.nonzero(np.triu(d <= r_cand, 1))
     pairs = np.stack([idx[ii], idx[jj]], 1) if ii.size else np.zeros((0, 2), np.int64)
     pair_dist = np.asarray(d[ii, jj], dtype=float) if ii.size else np.zeros(0, dtype=float)
     max_lag = max(1, _samples(EI_LAG_MS, fs))
@@ -616,6 +620,67 @@ def find_merges(ops, bfile, st, clu, n_units, device, E=None, cnt=None, shift=No
         group_n[B] = 0
         group_trains.pop(A, None)
         group_trains.pop(B, None)
+
+    # Distal copy dedup: pairs whose local Wall peaks are > 2 pitches apart (e.g.
+    # dendritic / proximal-axonal tails 100-160 um from soma on 30 um MEAs) yet whose
+    # full-array global EI peaks match within 2 pitches with EI cosine >= 0.90.
+    # Never union-merges (protects the soma from any second neuron at the distal site);
+    # strictly strips coincident duplicate spikes from the distal unit only.
+    if not os.environ.get('KILOSORT_NO_DISTAL_DD_DROP') and idx.size >= 2:
+        d_glob = np.hypot(*(pos_glob[idx][:, None, :] - pos_glob[idx][None, :, :]).transpose(2, 0, 1))
+        di, dj = np.nonzero(np.triu((d > r_cand) & (d_glob <= r_cand), 1))
+        if di.size:
+            dpairs = np.stack([idx[di], idx[dj]], 1)
+            # Keep only unambiguous (soma, distal) pairs: one within r_cand of global EI peak, one beyond.
+            sa = soma_dist[dpairs[:, 0]] <= r_cand
+            sb = soma_dist[dpairs[:, 1]] <= r_cand
+            one_soma = sa ^ sb
+            dpairs = dpairs[one_soma]
+            if dpairs.shape[0]:
+                # Orient so col 0 = soma, col 1 = distal copy
+                swap = soma_dist[dpairs[:, 1]] <= r_cand
+                dpairs = np.where(swap[:, None], dpairs[:, ::-1], dpairs)
+                dcos, dlag = ei_similarity(E, dpairs, max_lag)
+                keep_d = dcos >= EI_COS
+                dpairs, dcos, dlag = dpairs[keep_d], dcos[keep_d], dlag[keep_d]
+                fl, fh = _samples(FLANK_MS[0], fs), _samples(FLANK_MS[1], fs)
+                for k_d in np.argsort(-dcos, kind='stable'):
+                    u_soma = int(dpairs[k_d, 0])
+                    u_dist = int(dpairs[k_d, 1])
+                    ra_root, rb_root = int(root[u_soma]), int(root[u_dist])
+                    if ra_root == rb_root or group_n[ra_root] == 0 or group_n[rb_root] == 0:
+                        continue
+                    o_sd = int(dlag[k_d]) - int(shift[u_dist]) + int(shift[u_soma])
+                    O_sd = int(off[u_soma]) + o_sd - int(off[u_dist])
+                    ta_g = group_train(ra_root)
+                    rb_rows = np.concatenate([live_rows(m) for m in members[rb_root]])
+                    if ta_g.size == 0 or rb_rows.size == 0:
+                        continue
+                    tb_shifted = t_all[rb_rows] - (off[clu[rb_rows]] + O_sd)
+                    dup = near(ta_g, tb_shifted, sh)
+                    n_coinc = int(dup.sum())
+                    if n_coinc < 20:
+                        continue
+                    frac = max(n_coinc / max(ta_g.size, 1), n_coinc / max(rb_rows.size, 1))
+                    if frac < 0.30:
+                        continue
+                    # Chance coincidence in +-sh from FLANK_MS band
+                    tb_sorted = np.sort(tb_shifted)
+                    _, exp_ref = refractory_counts(ta_g, tb_sorted, fs)
+                    w_ref = max(_samples(REF_MS, fs) - sh + 1, 1)
+                    chance = exp_ref * (max(2 * sh - 1, 1) / (2.0 * w_ref))
+                    if n_coinc < 5.0 * max(chance, 1.0):
+                        continue
+                    dropped[rb_rows[dup]] = True
+                    for m in members[rb_root]:
+                        trains.pop(m, None)
+                    group_trains.pop(rb_root, None)
+                    group_n[rb_root] -= n_coinc
+                    log.append(dict(
+                        a=ra_root, b=rb_root, unit_a=u_soma, unit_b=u_dist,
+                        ei_cos=round(float(dcos[k_d]), 4), rule='distal_dd_drop',
+                        merged=False, dropped=n_coinc, frac=round(float(frac), 3),
+                    ))
     return root.copy(), off, dropped, log
 
 

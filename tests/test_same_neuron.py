@@ -631,3 +631,76 @@ def test_double_detection_vetoes_separable_rest_and_recovers_samesite_offset():
     ok_far, rule_far, _ = sn.decide(a_s, b_shifted, FS, offset=14, sep_rest=lambda: False,
                                     ei_cos=0.96, dist_um=30.0)
     assert not ok_far and rule_far == 'copy_offset'
+
+
+def test_distal_dd_drop_strips_copy_preserves_soma_and_other_neuron(monkeypatch):
+    """A distal copy (> 2 pitches away by Wall, 0 um by global EI) with MORE spikes
+    than its parent soma must NOT merge into or strip the soma; it must only drop
+    coincident duplicate spikes from the distal unit, preserving any other neuron's spikes."""
+    rng = np.random.default_rng(77)
+    n_ch = 6
+    xc = 30.0 * np.arange(n_ch, dtype=np.float32)
+    yc = np.zeros(n_ch, dtype=np.float32)
+    nt = 61
+    # Soma (unit 0) at ch 0 (300 spikes); distal unit (unit 1) has Wall at ch 4 (120 um > 60 um)
+    # with 200 coincident copies of unit 0 + 250 independent spikes (450 total > 300!).
+    t_soma = refractory(rng, 10.0, 30.0)[:300]
+    t_other = refractory(rng, 12.0, 30.0)
+    t_other = t_other[~sn.near(t_soma, t_other, 20)][:250]
+    t_dist = np.sort(np.r_[t_soma[:200] + 1, t_other])
+
+    st = np.zeros((t_soma.size + t_dist.size, 3), dtype=np.float64)
+    st[:, 0] = np.r_[t_soma, t_dist]
+    clu = np.r_[np.zeros(t_soma.size, dtype=np.int64), np.ones(t_dist.size, dtype=np.int64)]
+    o = np.argsort(st[:, 0], kind='stable')
+    st, clu = st[o], clu[o]
+
+    # Build synthetic global EIs: both units peak strongly on ch 0 (the soma), with EI cos ~ 0.99
+    tgrid = np.arange(nt) - 20
+    w = (-np.exp(-0.5 * (tgrid / 3.0) ** 2)).astype(np.float32)
+    E = torch.zeros((2, n_ch, nt), dtype=torch.float32)
+    E[0, 0] = 10.0 * torch.from_numpy(w)
+    E[0, 4] = 2.0 * torch.from_numpy(w)
+    E[1, 0] = 6.0 * torch.from_numpy(w)
+    E[1, 4] = 2.0 * torch.from_numpy(w)
+    # Local Wall puts unit 0 on ch 0 and unit 1 ONLY on ch 4 (120 um away!)
+    Wall = torch.zeros((2, n_ch, 1), dtype=torch.float32)
+    Wall[0, 0, 0] = 10.0
+    Wall[1, 4, 0] = 2.0
+
+    class DummyBfile:
+        n_batches = 10
+        NT = int(3.0 * FS)
+        nt = 61
+        imin = 0
+        batch_downsampling = 1
+
+    ops = dict(fs=FS, nt=nt, nt0min=20, batch_size=DummyBfile.NT,
+               probe=dict(xc=xc, yc=yc))
+    cnt = np.array([300, 300], dtype=np.int64)
+    shift = np.zeros(2, dtype=np.int64)
+
+    monkeypatch.delenv('KILOSORT_NO_DISTAL_DD_DROP', raising=False)
+    root, off, dropped, log = sn.find_merges(
+        ops, DummyBfile(), st, clu, 2, device=torch.device('cpu'),
+        E=E, cnt=cnt, shift=shift, Wall=Wall,
+    )
+    # Must NOT union-merge unit 0 and unit 1
+    assert root.tolist() == [0, 1]
+    # Must NOT drop any spike from soma (unit 0)
+    assert not dropped[clu == 0].any()
+    # Must strip ~200 coincident copies from distal unit 1, preserving ~250 independent spikes
+    n_drop_dist = int(dropped[clu == 1].sum())
+    assert 195 <= n_drop_dist <= 205, n_drop_dist
+    assert any(x['rule'] == 'distal_dd_drop' for x in log)
+
+    # Switch disables it cleanly
+    monkeypatch.setenv('KILOSORT_NO_DISTAL_DD_DROP', '1')
+    root2, _, dropped2, log2 = sn.find_merges(
+        ops, DummyBfile(), st, clu, 2, device=torch.device('cpu'),
+        E=E, cnt=cnt, shift=shift, Wall=Wall,
+    )
+    assert root2.tolist() == [0, 1]
+    assert not dropped2.any()
+    assert not any(x['rule'] == 'distal_dd_drop' for x in log2)
+
