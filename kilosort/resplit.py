@@ -534,3 +534,322 @@ def run(ops, st, clu, tF, Wall):
     logger.info(f'impure-cluster resplit: {len(splits)} splits {rules}; '
                 f'{n_units} -> {int(W_new.shape[0])} units ({elapsed:.2f}s)')
     return new_clu.astype(np.asarray(clu).dtype), W_new, stats
+
+
+DISTANT_MIN_CLUSTER = 200
+DISTANT_MIN_EXP = 15.0
+DISTANT_MIN_RVI = 0.25
+DISTANT_RVI_P = 1e-3
+DISTANT_MIN_UM = 90.0
+DISTANT_MIN_PITCHES = 3.0
+DISTANT_TOP_CHANS = 16
+DISTANT_MIN_VAR_RATIO = 2.0
+DISTANT_FIT_BATCHES = 150
+DISTANT_FIT_SPIKES = 600
+DISTANT_MIN_DP = 3.0
+DISTANT_DRIFT_DP_MAX = 1.25
+DISTANT_CROSS_MIN_EXP = 5.0
+DISTANT_CROSS_MIN_RATIO = 0.50
+DISTANT_CLEAN_RVI_MAX = 0.20
+
+
+def _drift_dp(t0, t1, ops):
+    """Standardized drift difference (d') between two spike trains when dshift exists."""
+    dshift = ops.get('dshift')
+    if dshift is None:
+        return 0.0
+    ds = np.asarray(dshift, dtype=np.float64)
+    if ds.ndim == 2:
+        ds = ds.mean(axis=1)
+    if ds.size < 2 or float(np.std(ds)) < 1e-6:
+        return 0.0
+    bs = float(ops.get('batch_size', 60000))
+    b0 = np.clip((t0 // bs).astype(np.int64), 0, ds.size - 1)
+    b1 = np.clip((t1 // bs).astype(np.int64), 0, ds.size - 1)
+    v0, v1 = ds[b0], ds[b1]
+    denom = float(np.sqrt(0.5 * (v0.var() + v1.var()) + 1e-12))
+    return float(abs(v1.mean() - v0.mean()) / denom)
+
+
+def _own_rvi(t_sorted, fs):
+    """Undirected own-ACG refractory violation ratio and (obs_u, exp_u)."""
+    if t_sorted.size < 2:
+        return 0.0, 0, 0.0
+    obs, exp = same_neuron.refractory_counts(t_sorted, t_sorted, fs)
+    obs_u, exp_u = obs // 2, exp / 2.0
+    return (obs_u / exp_u if exp_u > 1e-9 else 0.0), int(obs_u), float(exp_u)
+
+
+def run_distant(ops, bfile, st, clu, tF, Wall, device):
+    """YASS-inspired distant/axonal EI-channel resplit for proven high-RVI units.
+
+    Only inspects units whose own-ACG refractory rate already proves a multi-unit
+    mixture (typically 1-4% of units), leaving clean single units completely untouched.
+    Separates overlapping somas with distinct axons and strips passing-axon
+    contamination before `same_neuron.find_merges` runs.
+
+    Check-only switch: `KILOSORT_NO_DISTANT_RESPLIT=1` skips this step.
+    """
+    if disabled() or os.environ.get('KILOSORT_NO_DISTANT_RESPLIT'):
+        logger.info('distant-channel resplit skipped')
+        return clu, Wall, {'done': False, 'skipped': True}
+    if (bfile is None or tF is None or Wall is None or len(st) == 0
+            or 'iCC' not in ops or 'iU' not in ops or 'wPCA' not in ops
+            or 'fs' not in ops or 'probe' not in ops):
+        return clu, Wall, {'done': False, 'reason': 'missing_inputs'}
+    if not hasattr(bfile, 'padded_batch_to_torch'):
+        return clu, Wall, {'done': False, 'reason': 'no_bfile_reader'}
+
+    tic = time.time()
+    from kilosort import ei_peel
+    fs = float(ops['fs'])
+    nt = int(ops['nt'])
+    n_units = int(Wall.shape[0])
+    n_chan, n_pcs = int(Wall.shape[1]), int(Wall.shape[2])
+    if n_chan < DISTANT_TOP_CHANS * 2:
+        return clu, Wall, {'done': True, 'n_splits': 0, 'reason': 'few_channels'}
+
+    xy = np.stack([np.asarray(ops['probe']['xc']), np.asarray(ops['probe']['yc'])], 1).astype(np.float64)
+    if xy.shape[0] != n_chan:
+        return clu, Wall, {'done': False, 'reason': 'probe_mismatch'}
+    pitch = same_neuron._pitch(xy)
+    r_far = max(DISTANT_MIN_PITCHES * pitch, DISTANT_MIN_UM)
+
+    st_arr = np.asarray(st)
+    st0 = st_arr[:, 0].astype(np.int64, copy=False)
+    tps_all = st_arr[:, 1].astype(np.int64, copy=False)
+    clu_np = np.asarray(clu, dtype=np.int64)
+    iCC = ops['iCC'].detach().cpu().numpy() if hasattr(ops['iCC'], 'detach') else np.asarray(ops['iCC'])
+    iU = ops['iU'].detach().cpu().numpy() if hasattr(ops['iU'], 'detach') else np.asarray(ops['iU'])
+    wPCA = ops['wPCA'].detach().cpu().numpy() if hasattr(ops['wPCA'], 'detach') else np.asarray(ops['wPCA'])
+    wPCA_T = torch.as_tensor(wPCA.T.copy(), dtype=torch.float32, device=device)
+    tw = torch.arange(-(nt // 2), nt // 2 + 1, device=device)
+
+    order = np.argsort(clu_np, kind='stable')
+    clu_s = clu_np[order]
+    uniq_u, starts = np.unique(clu_s, return_index=True)
+    ends = np.r_[starts[1:], clu_s.size]
+
+    # Step 1: Identify proven high-RVI impure units (strictly skips clean units)
+    Wall_e = (Wall.detach().cpu().float().pow(2).sum(2).numpy()
+              if torch.is_tensor(Wall) else (np.asarray(Wall, dtype=np.float32) ** 2).sum(2))
+    cands = []
+    for u, s, e in zip(uniq_u, starts, ends):
+        u_i = int(u)
+        n_u = int(e - s)
+        if u_i < 0 or u_i >= n_units or n_u < DISTANT_MIN_CLUSTER:
+            continue
+        idx_u = order[s:e]
+        tu = np.sort(st0[idx_u])
+        rvi, obs_u, exp_u = _own_rvi(tu, fs)
+        if (exp_u >= DISTANT_MIN_EXP
+                and obs_u > DISTANT_MIN_RVI * exp_u
+                and float(poisson.sf(obs_u - 1, 0.15 * exp_u)) <= DISTANT_RVI_P):
+            mc = int(np.argmax(Wall_e[u_i]))
+            far_ch = np.flatnonzero(np.hypot(*(xy - xy[mc]).T) > r_far)
+            if far_ch.size >= DISTANT_TOP_CHANS:
+                cands.append((u_i, idx_u, rvi, mc, far_ch))
+
+    if not cands:
+        elapsed = time.time() - tic
+        logger.info(f'distant-channel resplit: 0 high-RVI candidates ({elapsed:.2f}s)')
+        return clu, Wall, {'done': True, 'n_candidates': 0, 'n_splits': 0, 'runtime': elapsed}
+
+    # Step 2: One pass over <= DISTANT_FIT_BATCHES uniform batches to fit distant-channel models
+    ib_all, xy1_all = ei_peel._batch_positions(ops, bfile, st_arr, 'peel')
+    NTpad = int(bfile.NT) + 2 * int(bfile.nt)
+    n_batches = int(bfile.n_batches)
+    sel_batches = set(np.linspace(0, n_batches - 1, min(DISTANT_FIT_BATCHES, n_batches), dtype=int).tolist())
+
+    by_b_fit = {}
+    for u_i, idx_u, _, _, _ in cands:
+        ib_u = ib_all[idx_u]
+        xy_u = xy1_all[idx_u]
+        ok = np.isin(ib_u, list(sel_batches)) & (xy_u - nt // 2 >= 0) & (xy_u + nt // 2 < NTpad)
+        sel = idx_u[ok]
+        if sel.size < 2 * MIN_MINOR:
+            continue
+        if sel.size > DISTANT_FIT_SPIKES:
+            sel = sel[np.linspace(0, sel.size - 1, DISTANT_FIT_SPIKES, dtype=int)]
+        for row in sel:
+            by_b_fit.setdefault(int(ib_all[row]), []).append((u_i, int(xy1_all[row]), int(st0[row])))
+
+    fit_feats = {u_i: [] for u_i, *_ in cands}
+    fit_times = {u_i: [] for u_i, *_ in cands}
+    for b in sorted(by_b_fit):
+        X = bfile.padded_batch_to_torch(b, ops)
+        items = by_b_fit[b]
+        pos = torch.tensor([x[1] for x in items], dtype=torch.int64, device=device)
+        clips = X[:, pos[:, None] + tw]  # (n_chan, M, nt)
+        proj = torch.einsum('cmt,tp->mcp', clips, wPCA_T).cpu().numpy().astype(np.float32)
+        for k, (u_i, _, t_abs) in enumerate(items):
+            fit_feats[u_i].append(proj[k])
+            fit_times[u_i].append(t_abs)
+
+    # Step 3: Screen candidates on distant-channel variance, 2-GMM, held-out ridge, time & drift
+    models = {}
+    for u_i, idx_u, rvi_orig, mc, far_ch in cands:
+        if len(fit_feats[u_i]) < 2 * MIN_MINOR:
+            continue
+        F = np.stack(fit_feats[u_i], axis=0)  # (M, n_chan, n_pcs)
+        ts_fit = np.asarray(fit_times[u_i], dtype=np.int64)
+        F_far = F[:, far_ch, :]
+        ch_var = F_far.var(axis=0).sum(axis=1)
+        med_v = float(np.median(ch_var))
+        top_idx = np.argsort(ch_var)[-DISTANT_TOP_CHANS:]
+        var_ratio = float(ch_var[top_idx[-1]] / (med_v + 1e-9))
+        if var_ratio < DISTANT_MIN_VAR_RATIO:
+            continue
+        ch_sel = far_ch[top_idx]
+        X_far = F[:, ch_sel, :].reshape(len(F), -1)
+        mu = X_far.mean(0)
+        Xc = X_far - mu
+        if float((Xc * Xc).sum()) <= 1e-12:
+            continue
+        _, evecs = np.linalg.eigh((Xc.T @ Xc).astype(np.float64))
+        k_pc = min(K_PCS, evecs.shape[1])
+        V = evecs[:, -k_pc:][:, ::-1].T.astype(np.float32)
+        gm = _fit_gmm2(Xc @ V.T)
+        if gm is None:
+            continue
+        lab = _predict_gmm2(Xc @ V.T, gm)
+        n0, n1 = int((lab == 0).sum()), int((lab == 1).sum())
+        if min(n0, n1) < MIN_MINOR:
+            continue
+        y = np.where(lab == 0, -1.0, 1.0)
+        Xs = np.column_stack([X_far.astype(np.float64), np.ones(len(X_far))])
+        xp = heldout_projection(Xs, y)
+        if not _size_aware_split(xp, y):
+            continue
+        p0, p1 = xp[y < 0], xp[y > 0]
+        dp = float(abs(p1.mean() - p0.mean()) / np.sqrt(0.5 * (p0.var() + p1.var()) + 1e-12))
+        if dp < DISTANT_MIN_DP:
+            continue
+        t0_f, t1_f = np.sort(ts_fit[lab == 0]), np.sort(ts_fit[lab == 1])
+        tmin, tmax = int(ts_fit.min()), int(ts_fit.max())
+        if tmax > tmin:
+            bins = np.linspace(tmin, tmax + 1, 11)
+            h0 = np.histogram(t0_f, bins)[0].astype(np.float64)
+            h1 = np.histogram(t1_f, bins)[0].astype(np.float64)
+            tcos = float((h0 @ h1) / (np.linalg.norm(h0) * np.linalg.norm(h1) + 1e-12))
+            if tcos < MIN_TIME_COS:
+                continue
+        if _drift_dp(t0_f, t1_f, ops) > DISTANT_DRIFT_DP_MAX:
+            continue
+        models[u_i] = dict(idx_u=idx_u, rvi_orig=rvi_orig, ch_sel=ch_sel,
+                           mu=mu, V=V, gm=gm, dp=dp, var_ratio=var_ratio)
+
+    if not models:
+        elapsed = time.time() - tic
+        logger.info(f'distant-channel resplit: 0 splits from {len(cands)} high-RVI candidates ({elapsed:.2f}s)')
+        return clu, Wall, {'done': True, 'n_candidates': len(cands), 'n_splits': 0, 'runtime': elapsed}
+
+    # Step 4: Full-recording classification for passing models (only their 16 channels!)
+    by_b_all = {}
+    full_lab = {}
+    for u_i, md in models.items():
+        idx_u = md['idx_u']
+        full_lab[u_i] = np.full(idx_u.size, -1, dtype=np.int64)
+        ok = (xy1_all[idx_u] - nt // 2 >= 0) & (xy1_all[idx_u] + nt // 2 < NTpad)
+        for loc_k in np.flatnonzero(ok):
+            row = int(idx_u[loc_k])
+            by_b_all.setdefault(int(ib_all[row]), []).append((u_i, int(loc_k), int(xy1_all[row])))
+
+    for b in sorted(by_b_all):
+        X = bfile.padded_batch_to_torch(b, ops)
+        by_u = {}
+        for u_i, loc_k, p in by_b_all[b]:
+            by_u.setdefault(u_i, []).append((loc_k, p))
+        for u_i, pts in by_u.items():
+            md = models[u_i]
+            pos = torch.tensor([p for _, p in pts], dtype=torch.int64, device=device)
+            ch_t = torch.as_tensor(md['ch_sel'], dtype=torch.int64, device=device)
+            clips = X[ch_t[:, None, None], pos[None, :, None] + tw[None, None, :]]
+            Xf = torch.einsum('cmt,tp->mcp', clips, wPCA_T).cpu().numpy().reshape(len(pts), -1)
+            labs = _predict_gmm2((Xf - md['mu']) @ md['V'].T, md['gm'])
+            loc_ks = np.array([lk for lk, _ in pts], dtype=np.int64)
+            full_lab[u_i][loc_ks] = labs
+
+    # Step 5: Exact biological verification gate on full-recording trains
+    tF_cpu = tF.detach().cpu().numpy() if hasattr(tF, 'detach') else np.asarray(tF)
+    new_clu = None
+    wall_updates = {}
+    wall_appends = []
+    splits = []
+    next_id = n_units
+
+    for u_i in sorted(models.keys()):
+        md = models[u_i]
+        idx_u = md['idx_u']
+        lab = full_lab[u_i]
+        # Assign any rare batch-edge spikes to the majority half
+        maj = 0 if (lab == 0).sum() >= (lab == 1).sum() else 1
+        lab[lab < 0] = maj
+        if (lab == 1).sum() > (lab == 0).sum():
+            lab = 1 - lab
+        n0, n1 = int((lab == 0).sum()), int((lab == 1).sum())
+        if min(n0, n1) < MIN_MINOR:
+            continue
+        tu = st0[idx_u]
+        t0 = np.sort(tu[lab == 0])
+        t1 = np.sort(tu[lab == 1])
+        tmin, tmax = int(tu.min()), int(tu.max())
+        if tmax > tmin:
+            bins = np.linspace(tmin, tmax + 1, 11)
+            h0 = np.histogram(t0, bins)[0].astype(np.float64)
+            h1 = np.histogram(t1, bins)[0].astype(np.float64)
+            tcos = float((h0 @ h1) / (np.linalg.norm(h0) * np.linalg.norm(h1) + 1e-12))
+            if tcos < MIN_TIME_COS:
+                continue
+        else:
+            tcos = 1.0
+        if _drift_dp(t0, t1, ops) > DISTANT_DRIFT_DP_MAX:
+            continue
+        obs_c, exp_c = same_neuron.refractory_counts(t0, t1, fs)
+        if exp_c < DISTANT_CROSS_MIN_EXP or obs_c <= DISTANT_CROSS_MIN_RATIO * exp_c:
+            continue
+        rvi0, _, _ = _own_rvi(t0, fs)
+        rvi1, _, _ = _own_rvi(t1, fs)
+        best_rvi = min(rvi0, rvi1)
+        if best_rvi >= DISTANT_CLEAN_RVI_MAX or best_rvi >= 0.5 * md['rvi_orig']:
+            continue
+
+        if new_clu is None:
+            new_clu = clu_np.copy()
+        uid_new = next_id
+        next_id += 1
+        new_clu[idx_u[lab == 1]] = uid_new
+        chs_u = iU[tps_all[idx_u]]
+        wall_updates[u_i] = _mean_wall_row_indexed(tF_cpu, idx_u[lab == 0], chs_u[lab == 0], iCC, n_chan, n_pcs)
+        wall_appends.append((uid_new, _mean_wall_row_indexed(tF_cpu, idx_u[lab == 1], chs_u[lab == 1], iCC, n_chan, n_pcs)))
+        splits.append(dict(
+            parent=u_i, new_unit=uid_new, n0=n0, n1=n1,
+            rvi_orig=round(float(md['rvi_orig']), 3),
+            rvi0=round(float(rvi0), 3), rvi1=round(float(rvi1), 3),
+            cross_obs=int(obs_c), cross_exp=round(float(exp_c), 1),
+            dp=round(float(md['dp']), 2), var_ratio=round(float(md['var_ratio']), 1),
+            t_cos=round(float(tcos), 2),
+        ))
+
+    elapsed = time.time() - tic
+    if not splits:
+        logger.info(f'distant-channel resplit: 0 verified splits from {len(cands)} high-RVI candidates ({elapsed:.2f}s)')
+        return clu, Wall, {'done': True, 'n_candidates': len(cands), 'n_splits': 0, 'runtime': elapsed}
+
+    wall_appends.sort(key=lambda x: x[0])
+    W_new = Wall.clone()
+    dev_w, dt_w = W_new.device, W_new.dtype
+    for sid, w_row in wall_updates.items():
+        W_new[sid] = torch.as_tensor(w_row, device=dev_w, dtype=dt_w)
+    extra = torch.as_tensor(np.stack([w for _, w in wall_appends], 0), device=dev_w, dtype=dt_w)
+    W_new = torch.cat([W_new, extra], dim=0)
+
+    stats = dict(
+        done=True, n_candidates=len(cands), n_units_before=n_units,
+        n_units_after=int(W_new.shape[0]), n_splits=len(splits),
+        runtime=elapsed, splits=splits,
+    )
+    ops['distant_resplit'] = stats
+    logger.info(f'distant-channel resplit: {len(splits)} splits from {len(cands)} high-RVI units; '
+                f'{n_units} -> {int(W_new.shape[0])} units ({elapsed:.2f}s)')
+    return new_clu.astype(np.asarray(clu).dtype), W_new, stats

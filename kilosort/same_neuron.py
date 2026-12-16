@@ -831,6 +831,7 @@ def run(ops, bfile, st, clu, tF, Wall, device, results_dir=None):
         return st, clu, tF, Wall
     from kilosort import resplit
     clu, Wall, _ = resplit.run(ops, st, clu, tF, Wall)
+    clu, Wall, _ = resplit.run_distant(ops, bfile, st, clu, tF, Wall, device)
     tic = time.time()
     n_units = int(Wall.shape[0])
     info = {}
