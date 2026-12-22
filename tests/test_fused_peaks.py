@@ -68,7 +68,20 @@ def test_peaks_nbr_buffer_overflow_grows_without_truncation(fresh_peaks_nbr):
     xy = fused_peaks.try_peaks_nbr(
         As, Amaxs, iC2_flat, NC2, NT_, NT0, 0.1, scratch=scratch)
     assert xy is not None and torch.equal(xy, ref)
-    assert scratch['_peaks_buf'][0].numel() >= len(ref)
+    if fused_peaks._has_atomics(As.device):  # the mask kernel has no buffer
+        assert scratch['_peaks_buf'][0].numel() >= len(ref)
+
+
+def test_peaks_mask_kernel_equals_stock(fresh_peaks_nbr, monkeypatch):
+    """Exercise the no-atomics path used before sm_70 on any card."""
+    monkeypatch.setattr(fused_peaks, '_has_atomics', lambda device: False)
+    for seed, quantize, th in ((60, False, 0.8), (61, True, 1.0), (63, False, 1e9)):
+        As, Amaxs, iC2_flat = nbr_problem(seed, quantize=quantize)
+        ref = stock(As, Amaxs, NT_, NT0, th).nonzero()
+        xy = fused_peaks._run_peaks_nbr(
+            As, torch.empty_like(As), iC2_flat, NC2, NT_, NT0, th,
+            fused_peaks._PEAKS_NBR_CONFIGS[0])
+        assert torch.equal(xy, ref)
 
 
 def test_try_peaks_nbr_gate_sets_nbr_ready_and_skips_amaxs(fresh_peaks_nbr):

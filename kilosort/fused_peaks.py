@@ -94,6 +94,39 @@ if _HAVE_TRITON:
                     tl.store(out_k_ptr + slot, k.to(tl.int32), mask=store_m)
                     tl.store(out_c_ptr + slot, cols.to(tl.int32), mask=store_m)
 
+    @triton.jit
+    def _nbr_peaks_mask_kernel(
+            As_ptr, P_ptr, iC2_ptr, out_ptr, s_row, NT, Nfilt, Th,
+            NC2: tl.constexpr, BLOCK_C: tl.constexpr):
+        """Same test as `_nbr_peaks_compact_kernel`, written to a mask: no atomics."""
+        k = tl.program_id(0)
+        cols = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
+        valid = cols < NT
+        rbase = k.to(tl.int64) * s_row
+        a = tl.load(As_ptr + rbase + cols, mask=valid, other=0.0)
+        alive = (a > Th) & valid
+        p = 0
+        if tl.sum(alive.to(tl.int32)) == 0:
+            p = NC2
+        acc = tl.full((BLOCK_C,), float('-inf'), tl.float32)
+        while p < NC2:
+            for _ in tl.static_range(4):
+                if p < NC2:
+                    c = tl.load(iC2_ptr + p * Nfilt + k).to(tl.int64)
+                    v = tl.load(P_ptr + c * s_row + cols, mask=valid, other=float('-inf'))
+                    acc = tl.maximum(acc, v)
+                    p += 1
+            alive = alive & (acc <= a)
+            if tl.sum(alive.to(tl.int32)) == 0:
+                p = NC2
+        res = (acc == a) & alive
+        tl.store(out_ptr + k.to(tl.int64) * NT + cols, res.to(tl.uint8), mask=valid)
+
+
+def _has_atomics(device):
+    """Triton's `atomic_add` does not compile below sm_70, whatever its `sem`."""
+    return torch.cuda.get_device_capability(device)[0] >= 7
+
 
 def _stock_mask(As, Amaxs, nt, nt0, Th):
     Am = Amaxs.clone()
@@ -156,8 +189,15 @@ def _run_peaks_nbr(As, P, iC2_flat, nC2, nt, nt0, Th, cfg, scratch=None):
         As, P, As.stride(0), NT, nt, nt0,
         WIN=win, W_P=w_p, B_SEG=b_seg, num_warps=pw
     )
-    out_k, out_c, cnt = _get_peak_buffers(As.device, scratch)
     grid = (Nfilt, triton.cdiv(NT, mc))
+    if not _has_atomics(As.device):
+        hit = torch.empty((Nfilt, NT), dtype=torch.uint8, device=As.device)
+        _nbr_peaks_mask_kernel[grid](
+            As, P, iC2_flat, hit, As.stride(0), NT, Nfilt, float(Th),
+            NC2=int(nC2), BLOCK_C=mc, num_warps=mw
+        )
+        return hit.nonzero()
+    out_k, out_c, cnt = _get_peak_buffers(As.device, scratch)
     while True:
         max_peaks = out_k.numel()
         cnt.zero_()

@@ -229,6 +229,33 @@ def test_rows_configs_match_the_tile_kernel():
         assert torch.equal(I, rI), cfg
 
 
+@pytest.mark.parametrize('cfg', fused_detect._OLD_GPU_CONFIGS)
+def test_lane_configs_match_the_rows2_kernel(cfg):
+    """The old-GPU 'lane' kernel does the same FMAs in the same order as
+    'rows2', so the two must agree exactly whatever stock does here. NT is cut
+    to an odd length to cover the row padding."""
+    B, weigh, iC, iC2_flat = make_problem(4)
+    B = B[:, :, :NT - 11].contiguous()
+    ref = [b[:, :NT - 11].contiguous() for b in buffers()]
+    got = [torch.empty_like(b) for b in ref]
+    fused_detect._run(B, weigh, iC, iC2_flat, NC2, NFILT, *ref, ('rows2', 128, 1))
+    fused_detect._run(B, weigh, iC, iC2_flat, NC2, NFILT, *got, cfg)
+    for g, r in zip(got, ref):
+        assert torch.equal(g, r)
+
+
+@pytest.mark.parametrize('major,first', [(5, 'lane'), (6, 'lane'), (7, 'rows2'),
+                                         (8, 'rows2')])
+def test_lane_is_only_offered_before_volta(monkeypatch, major, first):
+    B, weigh, _, _ = make_problem(4)
+    monkeypatch.setattr(torch.cuda, 'get_device_capability',
+                        lambda device=None: (major, 0))
+    ladder = fused_detect._configs_for(weigh, B)
+    if not any(c[0] == 'rows2' for c in ladder):
+        pytest.skip('rows kernels are not eligible at these shapes')
+    assert ladder[0][0] == first
+
+
 def test_need_amax_false_leaves_amaxs_alone():
     B, weigh, iC, iC2_flat = make_problem(5)
     As, imaxs, Amaxs = buffers()
