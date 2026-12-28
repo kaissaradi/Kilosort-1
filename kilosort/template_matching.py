@@ -7,7 +7,7 @@ import torch
 from torch.nn.functional import conv1d, max_pool1d
 from tqdm import tqdm
 
-from kilosort import CCG, fused_conv, fused_peel, fused_peel_cond, fused_peel_max, fused_peel_store
+from kilosort import CCG, fused_conv, fused_peel, fused_peel_cond, fused_peel_max, fused_peel_store, graph_peel
 from kilosort.utils import (
     get_spike_buffer_capacity,
     grow_spike_buffer_capacity,
@@ -176,6 +176,9 @@ def extract(ops, bfile, U, device=torch.device('cuda'), progress_bar=None,
 
     if ibatch >= 0:
         log_performance(logger, 'debug', f'Batch {ibatch}')
+    if (match_cache or {}).get('graph_peel'):
+        logger.info(f"graph peel: {match_cache.get('n_graph_ties', 0)} of {n_batches} "
+                    'batches redone by the loop for tied peaks')
     ops['n_batches_max_peels'] = int((match_cache or {}).get('n_max_peels', 0))
 
     isort = np.argsort(st[:k, 0])
@@ -283,6 +286,19 @@ def run_matching(ops, X, U, ctc, device=torch.device('cuda'), unit_cache=None,
     if B is None:
         B = matching_projection(X, unit_cache, nt)
 
+    out = graph_peel.run(unit_cache, X, B, ctc, nt, Th, max_peels)
+    if out is not None and graph_peel.trusted(unit_cache):
+        st, amps, th_amps, Xres, B, capped = out
+        k = len(st)
+        if capped:
+            unit_cache['n_max_peels'] = unit_cache.get('n_max_peels', 0) + 1
+        if k > 0 and not os.environ.get('KILOSORT_NO_PAIR_REFIT'):
+            st, amps, th_amps, k = _pair_refit(
+                Xres, B, st, amps, th_amps, k, ctc, s, U_time, unit_cache,
+                tiwave, trange, nt, Th * Th
+            )
+        return st[:k], amps[:k], th_amps[:k], Xres
+
     NT = int(X.shape[-1])
     peel_cap = min(100000, max(2048, NT // 8))
     st = torch.zeros((peel_cap, 2), dtype=torch.int64, device=device)
@@ -328,6 +344,9 @@ def run_matching(ops, X, U, ctc, device=torch.device('cuda'), unit_cache=None,
             colmax.update(B, iX, iY, only_live, nt)
     else:
         unit_cache['n_max_peels'] = unit_cache.get('n_max_peels', 0) + 1
+
+    if out is not None:
+        graph_peel.check(unit_cache, out, (st[:k], amps[:k], th_amps[:k], Xres, B))
 
     if k > 0 and not os.environ.get('KILOSORT_NO_PAIR_REFIT'):
         st, amps, th_amps, k = _pair_refit(
