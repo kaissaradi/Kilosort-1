@@ -14,7 +14,7 @@ import torch
 
 from kilosort import CCG
 from kilosort.preprocessing import (
-    apply_highpass_rfft,
+    apply_highpass_fast, fast_highpass_len, apply_highpass_rfft,
     get_drift_matrix,
     rfft_highpass,
 )
@@ -1423,9 +1423,14 @@ class BinaryFiltered(BinaryRWFile):
         if self.hp_filter is not None:
             nt_len = int(X.shape[1])
             if self._fwav_cache is None or self._fwav_cache_nt != nt_len:
-                self._fwav_cache = rfft_highpass(self.hp_filter, NT=nt_len)
+                self._fwav_fast = fast_highpass_len(nt_len)
+                self._fwav_cache = rfft_highpass(
+                    self.hp_filter, NT=self._fwav_fast or nt_len)
                 self._fwav_cache_nt = nt_len
-            X = apply_highpass_rfft(X, self._fwav_cache, NT=nt_len)
+            if self._fwav_fast:
+                X = apply_highpass_fast(X, self._fwav_cache, self._fwav_fast)
+            else:
+                X = apply_highpass_rfft(X, self._fwav_cache, NT=nt_len)
 
         if self.artifact_threshold < np.inf:
             if torch.any(torch.abs(X) >= self.artifact_threshold):

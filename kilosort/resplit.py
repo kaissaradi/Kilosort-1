@@ -778,19 +778,34 @@ def run_distant(ops, bfile, st, clu, tF, Wall, device, E=None):
             by_b_all.setdefault(int(ib_all[row]), []).append((u_i, int(loc_k), int(xy1_all[row])))
 
     pred_b_ids = np.array(sorted(by_b_all), dtype=np.int64)
+    # All candidate spikes of a batch go through one gather and one PCA projection
+    # on the GPU, with one copy back; each model then predicts once.
+    m_ids = list(models)
+    m_pos = {u_i: k for k, u_i in enumerate(m_ids)}
+    ch_all = torch.as_tensor(np.stack([models[u]['ch_sel'] for u in m_ids]),
+                             dtype=torch.int64, device=device)
+    Z_full = {u: np.empty((full_lab[u].size, models[u]['V'].shape[0]), np.float32) for u in m_ids}
+    got = {u: np.zeros(full_lab[u].size, dtype=bool) for u in m_ids}
     for b, X in _iter_bfile_batches(bfile, ops, pred_b_ids):
-        by_u = {}
-        for u_i, loc_k, p in by_b_all[int(b)]:
-            by_u.setdefault(u_i, []).append((loc_k, p))
-        for u_i, pts in by_u.items():
+        pts = by_b_all[int(b)]
+        k_np = np.array([m_pos[u_i] for u_i, _, _ in pts], dtype=np.int64)
+        loc_np = np.array([lk for _, lk, _ in pts], dtype=np.int64)
+        k_t = torch.as_tensor(k_np, device=device)
+        pos = torch.tensor([p for _, _, p in pts], dtype=torch.int64, device=device)
+        feats = []
+        for a0 in range(0, len(pts), 4096):
+            sl = slice(a0, a0 + 4096)
+            clips = X[ch_all[k_t[sl]][:, :, None], pos[sl][:, None, None] + tw[None, None, :]]
+            feats.append(clips @ wPCA_T)
+        Xf = torch.cat(feats).cpu().numpy().reshape(len(pts), -1)
+        for k in np.unique(k_np):
+            u_i, sel = m_ids[k], k_np == k
             md = models[u_i]
-            pos = torch.tensor([p for _, p in pts], dtype=torch.int64, device=device)
-            ch_t = torch.as_tensor(md['ch_sel'], dtype=torch.int64, device=device)
-            clips = X[ch_t[:, None, None], pos[None, :, None] + tw[None, None, :]]
-            Xf = torch.einsum('cmt,tp->mcp', clips, wPCA_T).cpu().numpy().reshape(len(pts), -1)
-            labs = _predict_gmm2((Xf - md['mu']) @ md['V'].T, md['gm'])
-            loc_ks = np.array([lk for lk, _ in pts], dtype=np.int64)
-            full_lab[u_i][loc_ks] = labs
+            Z_full[u_i][loc_np[sel]] = (Xf[sel] - md['mu']) @ md['V'].T
+            got[u_i][loc_np[sel]] = True
+    for u_i in m_ids:
+        if got[u_i].any():
+            full_lab[u_i][got[u_i]] = _predict_gmm2(Z_full[u_i][got[u_i]], models[u_i]['gm'])
 
     # Step 5: Exact biological verification gate on full-recording trains
     tF_cpu = tF.detach().cpu().numpy() if hasattr(tF, 'detach') else np.asarray(tF)

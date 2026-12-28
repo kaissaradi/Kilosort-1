@@ -1,3 +1,4 @@
+import os
 import torch
 import numpy as np
 from scipy.signal import butter, filtfilt
@@ -114,6 +115,44 @@ def fft_highpass(hp_filter, NT=30122):
 def rfft_highpass(hp_filter, NT=30122):
     """Real-FFT of the high-pass impulse response (length NT//2+1 complex)."""
     return rfft(_pad_or_crop_filter(hp_filter, NT))
+
+
+FAST_FFT_MIN_PAD = 512
+
+
+def fast_highpass_len(NT):
+    """Smallest even 2-3-5-smooth length with >= FAST_FFT_MIN_PAD samples of
+    circular context on both sides of NT; 0 when NT itself is already smooth."""
+    def smooth(n):
+        for p in (2, 3, 5):
+            while n % p == 0:
+                n //= p
+        return n == 1
+    if smooth(NT) or os.environ.get('KILOSORT_NO_FAST_FFT') or NT < 4 * FAST_FFT_MIN_PAD:
+        return 0
+    n = NT + 2 * FAST_FFT_MIN_PAD
+    n += n % 2
+    while not smooth(n):
+        n += 2
+    return n
+
+
+def apply_highpass_fast(X, fwav_r, n):
+    """Same circular filter as apply_highpass_rfft at X's own length, computed at
+    the FFT-friendly length n.
+
+    Batch lengths such as 10162 = 2 * 5081 have a large prime factor and take the
+    slow FFT route. X is extended by its own circular continuation, so the result
+    differs only where the impulse response reaches past the padding, which is
+    below float32 rounding at FAST_FFT_MIN_PAD samples (300 Hz high-pass).
+    fwav_r: rfft_highpass(filter, NT=n).
+    """
+    NT = int(X.shape[-1])
+    p = (n - NT) // 2
+    Z = torch.cat((X[:, NT - p:], X, X[:, :n - NT - p]), 1)
+    Y = irfft(rfft(Z) * torch.conj(fwav_r), n=n)
+    # fftshift, then drop the padding
+    return torch.roll(Y, n // 2, -1)[:, p:p + NT].contiguous()
 
 
 def apply_highpass_rfft(X, fwav_r, NT=None):

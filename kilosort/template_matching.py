@@ -430,13 +430,12 @@ def _pair_refit(Xres, B, st, amps, th_amps, k, ctc, s, U_time, unit_cache,
     beta_j = B[j, tj] / (1 - c * c)
     amp_j = (beta_j * s[j]).view(-1, 1)
     d_amp_y = (-c * beta_j * s[py[par]]).view(-1, 1)
+    # Only the residual is needed from here on (features are read from Xres);
+    # B is not used after the refit, so it is not brought up to date.
     for units, times, amp in ((j, tj, amp_j), (py[par], px[par], d_amp_y)):
         for g in _disjoint_groups(times, 2 * nt + 1):
             waves = U_time[units[g]].permute(1, 0, 2)
             Xres[:, times[g].view(-1, 1) + tiwave] -= amp[g] * waves
-            B[:, (times[g].view(-1, 1) + trange).clamp(0, NT - 1)] -= (
-                amp[g] * ctc[:, units[g], :]
-            )
     amps[par] += d_amp_y
     need = k + m
     if need > st.shape[0]:
